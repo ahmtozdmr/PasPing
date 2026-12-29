@@ -1,7 +1,8 @@
 //! Windows ICMP API'si. Yönetici yetkisi gerektirmez.
 
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::ptr::null;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE, SYSTEMTIME};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
@@ -48,6 +49,11 @@ impl Net for Windows {
             SocketAddr::V4(a) => Some(*a.ip()),
             SocketAddr::V6(_) => None,
         })
+    }
+
+    /// Yalnızca bağlantı kurulup kapatılır, veri gönderilmez.
+    fn connect(&self, ip: Ipv4Addr, port: u16, timeout_ms: u32) -> bool {
+        TcpStream::connect_timeout(&(ip, port).into(), Duration::from_millis(timeout_ms.into())).is_ok()
     }
 
     fn now(&self) -> Stamp {

@@ -31,23 +31,39 @@ pub fn parse(text: &str) -> Parsed {
             cols = header;
             continue;
         }
-        if !parse_row(&row, cols, &mut out.entries) {
-            out.skipped.push(row.join(" "));
+        if let Err(reason) = parse_row(&row, cols, &mut out.entries) {
+            out.skipped.push(row.join(" ").trim().to_string() + reason);
         }
     }
     out
 }
 
+/// Bir seferde eklenebilecek en büyük subnet (/20 = 4094 adres).
+const MIN_PREFIX: u8 = 20;
+
 /// Elle yazılan tek satır. "10.0.0.1, 10.0.0.2" gibi yalnızca IP'lerden oluşan satır ayrı hostlardır.
+/// "10.0.0.5/24" ve "10.0.0.0 255.255.255.0" bütün subnet demektir.
 pub fn parse_typed(text: &str) -> Parsed {
     let words: Vec<&str> = text.split([' ', ',', ';', '\t']).filter(|w| !w.is_empty()).collect();
+    if let [ip, mask] = words[..]
+        && let (Some(ip), Some(prefix)) = (parse_ip(ip), mask_prefix(mask))
+    {
+        return parse(&network(ip, prefix));
+    }
+    let words: Vec<String> = words
+        .iter()
+        .map(|w| match parse_net(w) {
+            Some((ip, prefix)) => network(ip, prefix),
+            None => (*w).to_string(),
+        })
+        .collect();
     if words.iter().all(|w| parse_ip(w).is_some()) {
         return parse(&words.join("\n"));
     }
     parse(text)
 }
 
-fn parse_row(row: &[String], cols: Columns, out: &mut Vec<Entry>) -> bool {
+fn parse_row(row: &[String], cols: Columns, out: &mut Vec<Entry>) -> Result<(), &'static str> {
     let at = |i: Option<usize>| i.and_then(|i| row.get(i)).filter(|c| !c.is_empty());
 
     // Önce başlıktaki IP sütunu, sonra tamamı IP olan ilk hücre, en son içinde IP geçen hücre.
@@ -63,21 +79,59 @@ fn parse_row(row: &[String], cols: Columns, out: &mut Vec<Entry>) -> bool {
         .cloned();
 
     if let Some(cell) = ip_cell {
-        let name = name.unwrap_or_default();
-        out.extend(ips_in(cell).into_iter().map(|ip| Entry { name: name.clone(), ip: Some(ip) }));
-        return true;
+        // Sıra numarası olabilecek sayılar yalnızca başka ad yoksa ad sayılır.
+        let name = name.or_else(|| row.iter().find(is_name).cloned()).unwrap_or_default();
+        let mut ips = Vec::new();
+        for word in words_in(cell) {
+            match parse_net(word) {
+                // "10.0.0.5/24" bir sunucunun adresidir, "10.0.0.0/24" ise subnetin kendisi.
+                Some((ip, prefix)) if prefix < 31 && u32::from(ip) & !mask(prefix) == 0 => {
+                    if prefix < MIN_PREFIX {
+                        return Err(" (subnet en fazla /20 olabilir)");
+                    }
+                    let base = u32::from(ip);
+                    ips.extend((base + 1..base + !mask(prefix)).map(Ipv4Addr::from));
+                }
+                _ => ips.extend(parse_ip(word)),
+            }
+        }
+        out.extend(ips.into_iter().map(|ip| Entry { name: name.clone(), ip: Some(ip) }));
+        return Ok(());
     }
     // Hatalı yazılmış bir IP varsa sessizce hostname'e dönme; satırı bildir.
     if row.iter().any(|c| looks_like_ip(c)) {
-        return false;
+        return Err("");
     }
     match name {
         Some(name) if is_hostname(&name) => {
             out.push(Entry { name, ip: None });
-            true
+            Ok(())
         }
-        _ => false,
+        _ => Err(""),
     }
+}
+
+fn mask(prefix: u8) -> u32 {
+    u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+}
+
+/// Adresi ait olduğu subnetin yazımına çevirir: 10.0.0.5, 24 -> "10.0.0.0/24"
+fn network(ip: Ipv4Addr, prefix: u8) -> String {
+    if prefix > 30 {
+        return ip.to_string();
+    }
+    format!("{}/{prefix}", Ipv4Addr::from(u32::from(ip) & mask(prefix)))
+}
+
+fn parse_net(word: &str) -> Option<(Ipv4Addr, u8)> {
+    let (ip, prefix) = word.split_once('/')?;
+    Some((parse_ip(ip)?, prefix.parse().ok().filter(|p| *p <= 32)?))
+}
+
+/// "255.255.255.0" -> 24
+fn mask_prefix(s: &str) -> Option<u8> {
+    let bits = u32::from(s.parse::<Ipv4Addr>().ok()?);
+    (bits.leading_ones() + bits.trailing_zeros() == 32 && bits >= 0xFF00_0000).then(|| bits.leading_ones() as u8)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -184,7 +238,11 @@ fn split_cells(line: &str) -> Vec<String> {
 }
 
 fn ips_in(cell: &str) -> Vec<Ipv4Addr> {
-    cell.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')).filter_map(parse_ip).collect()
+    words_in(cell).filter_map(parse_ip).collect()
+}
+
+fn words_in(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')).filter(|w| !w.is_empty())
 }
 
 /// `10.0.0.1`, `010.000.000.001`, `10.0.0.1/24` ve `10.0.0.1:443` biçimlerini kabul eder.
@@ -264,6 +322,11 @@ mod tests {
     }
 
     #[test]
+    fn numeric_hostname_is_kept() {
+        assert_eq!(pairs("00123\t10.0.0.1"), want(&[("00123", "10.0.0.1")]));
+    }
+
+    #[test]
     fn ip_notations() {
         assert_eq!(
             pairs("a\t10.0.0.1/24\nb\t10.0.0.2:443\nc\t010.000.000.003"),
@@ -294,6 +357,29 @@ mod tests {
         assert_eq!(typed("srv01.example.com"), want(&[("srv01.example.com", "")]));
         assert_eq!(typed("10.0.0.1, 10.0.0.2 10.0.0.3"), want(&[("", "10.0.0.1"), ("", "10.0.0.2"), ("", "10.0.0.3")]));
         assert_eq!(parse_typed("10.0.0.300").skipped, ["10.0.0.300"]);
+    }
+
+    #[test]
+    fn subnets_expand() {
+        let ips = |p: Parsed| p.entries.iter().map(|e| e.ip.unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ips(parse_typed("10.0.0.0/30")), ["10.0.0.1", "10.0.0.2"]);
+        for t in ["10.0.0.0/24", "10.0.0.57/24", "10.0.0.0 255.255.255.0", "10.0.0.57 255.255.255.0"] {
+            let v = ips(parse_typed(t));
+            assert_eq!((v.len(), v[0].as_str(), v[253].as_str()), (254, "10.0.0.1", "10.0.0.254"), "{t}");
+        }
+        assert_eq!(ips(parse_typed("10.0.0.0/30, 10.0.1.0/30")).len(), 4);
+        assert_eq!(ips(parse_typed("10.0.0.0/20")).len(), 4094);
+        assert_eq!(ips(parse_typed("10.0.0.5/32")), ["10.0.0.5"]);
+        // Excel'de: ağ adresi açılır, sunucu adresi açılmaz
+        let p = parse("VLAN10\t10.0.10.0/29\nSRV01\t10.0.0.5/24");
+        assert_eq!((p.entries.len(), p.entries[0].name.as_str(), p.entries[6].name.as_str()), (7, "VLAN10", "SRV01"));
+    }
+
+    #[test]
+    fn huge_subnet_is_refused() {
+        let p = parse_typed("10.0.0.0/8");
+        assert_eq!(p.entries, []);
+        assert_eq!(p.skipped, ["10.0.0.0/8 (subnet en fazla /20 olabilir)"]);
     }
 
     #[test]

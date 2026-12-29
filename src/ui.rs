@@ -6,26 +6,33 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL, LOCALE_SLIST};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
-use crate::engine::{Engine, Host, Stamp, Status};
-use crate::{net, parse};
+use crate::engine::{Engine, Host, Net, Status};
+use crate::export::{Table, Tone, Value};
+use crate::ports::{self, Port};
+use crate::settings::Settings;
+use crate::{net, parse, ports_dialog};
 
 const ID_PASTE: usize = 101;
 const ID_TOGGLE: usize = 102;
 const ID_CLEAR: usize = 103;
-const ID_ONLY_DOWN: usize = 104;
+const ID_FILTER: usize = 104;
 const ID_INTERVAL: usize = 105;
 const ID_TIMEOUT: usize = 106;
 const ID_LIST: usize = 107;
@@ -35,28 +42,94 @@ const ID_DELETE: usize = 110;
 const ID_SELECT_ALL: usize = 111;
 const ID_MANUAL: usize = 112;
 const ID_ADD: usize = 113;
+const ID_CHECK_PORTS: usize = 114;
+const ID_PORTS: usize = 115;
+const ID_COLUMNS: usize = 116;
+const ID_EXPORT: usize = 117;
+const ID_SCAN: usize = 118;
+/// Sütun menüsünde her sütun için bir kimlik
+const ID_COLUMN_FIRST: usize = 300;
 
 const CF_UNICODETEXT: u32 = 13;
 
-const RED: COLORREF = 0x0000_00C8;
 const GREY: COLORREF = 0x0080_8080;
 
-/// Başlık, genişlik, sağa yaslı mı
-const COLUMNS: [(&str, i32, bool); 14] = [
-    ("Hostname", 170, false),
-    ("IP adresi", 110, false),
-    ("Durum", 130, false),
-    ("Süre (ms)", 70, true),
-    ("Başarılı", 65, true),
-    ("Hatalı", 60, true),
-    ("% Kayıp", 65, true),
-    ("Art arda hata", 85, true),
-    ("Ort. (ms)", 70, true),
-    ("Min (ms)", 65, true),
-    ("Maks (ms)", 70, true),
-    ("TTL", 45, true),
-    ("Son başarılı", 130, false),
-    ("Son hata", 130, false),
+struct Column {
+    /// Ayar dosyasındaki adı
+    key: &'static str,
+    title: &'static str,
+    width: i32,
+    right: bool,
+    value: fn(&Host, &[Port]) -> Value,
+}
+
+const fn col(key: &'static str, title: &'static str, width: i32, right: bool, value: fn(&Host, &[Port]) -> Value) -> Column {
+    Column { key, title, width, right, value }
+}
+
+static COLUMNS: [Column; 16] = [
+    col("name", "Hostname", 150, false, |h, _| text(h.name.clone())),
+    col("ip", "IP adresi", 105, false, |h, _| h.ip.map_or(Value::Empty, |i| text(i.to_string()))),
+    col("status", "Durum", 150, false, |h, _| text(status_text(h))),
+    col("ms", "Süre (ms)", 65, true, |h, _| h.last.map_or(Value::Empty, |r| Value::Int(r.ms))),
+    col("open", "Açık portlar", 260, false, |h, p| {
+        if !h.open_ports.is_empty() {
+            text(ports::describe(p, &h.open_ports))
+        } else if h.ports_pending > 0 {
+            text("Kontrol ediliyor".into())
+        } else if h.ports_checked {
+            text("Yok".into())
+        } else {
+            Value::Empty
+        }
+    }),
+    col("lost", "Kapanan portlar", 110, false, |h, p| text(ports::describe(p, &h.lost_ports))),
+    col("ok", "Başarılı", 60, true, |h, _| started(h, h.ok)),
+    col("failed", "Hatalı", 55, true, |h, _| started(h, h.failed)),
+    col("loss", "% Kayıp", 60, true, |h, _| h.loss().map_or(Value::Empty, Value::Decimal)),
+    col("streak", "Art arda hata", 85, true, |h, _| started(h, h.streak)),
+    col("avg", "Ort. (ms)", 65, true, |h, _| h.avg().map_or(Value::Empty, Value::Decimal)),
+    col("min", "Min (ms)", 60, true, |h, _| if h.ok > 0 { Value::Int(h.min_ms) } else { Value::Empty }),
+    col("max", "Maks (ms)", 70, true, |h, _| if h.ok > 0 { Value::Int(h.max_ms) } else { Value::Empty }),
+    col("ttl", "TTL", 40, true, |h, _| h.last.map_or(Value::Empty, |r| Value::Int(r.ttl.into()))),
+    col("last_ok", "Son başarılı", 130, false, |h, _| h.last_ok.map_or(Value::Empty, Value::Time)),
+    col("last_fail", "Son hata", 130, false, |h, _| h.last_fail.map_or(Value::Empty, Value::Time)),
+];
+
+fn text(s: String) -> Value {
+    if s.is_empty() { Value::Empty } else { Value::Text(s) }
+}
+
+fn started(h: &Host, v: u32) -> Value {
+    if h.ok + h.failed > 0 { Value::Int(v) } else { Value::Empty }
+}
+
+fn status_text(h: &Host) -> String {
+    match h.status {
+        Status::Waiting => "Bekliyor".into(),
+        Status::Up if h.is_lossy() => "Erişiliyor, kayıp var".into(),
+        Status::Up if h.is_suspect() => "Erişiliyor, port kapandı".into(),
+        Status::Up => "Erişiliyor".into(),
+        Status::DnsError => "DNS bulunamadı".into(),
+        Status::Failed(code) => net::error_text(code),
+    }
+}
+
+fn tone(h: &Host) -> Tone {
+    match h.status {
+        Status::Waiting => Tone::Normal,
+        Status::Up if h.is_suspect() => Tone::Warn,
+        Status::Up => Tone::Good,
+        Status::Failed(_) | Status::DnsError => Tone::Bad,
+    }
+}
+
+type Filter = (&'static str, fn(&Host) -> bool, &'static str);
+const FILTERS: [Filter; 4] = [
+    ("Tümü", |_| true, ""),
+    ("Erişilenler", |h| h.status == Status::Up, "Erişilen host yok"),
+    ("Erişilemeyenler", Host::is_down, "Erişilemeyen host yok"),
+    ("Olası sorunlular", Host::is_suspect, "Olası sorunlu host yok"),
 ];
 
 struct App {
@@ -66,13 +139,19 @@ struct App {
     list: HWND,
     status: HWND,
     toggle: HWND,
-    only_down: HWND,
+    filter: HWND,
+    check_ports: HWND,
+    font: HFONT,
     interval: HWND,
     timeout: HWND,
     manual: HWND,
     toolbar_height: i32,
     rows: RefCell<Vec<Host>>,
     version: Cell<u64>,
+    /// Listedeki sütunların COLUMNS içindeki yerleri (eklenme sırasıyla)
+    visible: RefCell<Vec<usize>>,
+    ports: RefCell<Vec<Port>>,
+    decimal: String,
     /// Sütun ve azalan mı; `None` ise yapıştırma sırası
     sort: Cell<Option<(usize, bool)>>,
 }
@@ -83,20 +162,34 @@ fn with_app<R>(f: impl FnOnce(&App) -> R) -> Option<R> {
     APP.with(|a| a.get().map(f))
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+pub fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, msg, w, l) }
 }
 
-fn set_text(h: HWND, s: &str) {
+pub fn set_text(h: HWND, s: &str) {
     unsafe { SetWindowTextW(h, wide(s).as_ptr()) };
+}
+
+pub fn window_text(h: HWND) -> String {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Windows bölge ayarından ondalık (Türkçe: ",") veya liste (Türkçe: ";") ayracı
+fn locale(what: u32, default: &str) -> String {
+    let mut buf = [0u16; 8];
+    let len = unsafe { GetLocaleInfoEx(null(), what, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 { String::from_utf16_lossy(&buf[..len as usize - 1]) } else { default.into() }
 }
 
 pub fn run() {
     unsafe {
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32); // dosya kaydetme penceresi için
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
@@ -124,10 +217,15 @@ pub fn run() {
             (1300 * dpi / 96).min(GetSystemMetrics(SM_CXSCREEN) * 95 / 100), 640 * dpi / 96,
             null_mut(), null_mut(), inst, null(),
         );
-        let app = build(wnd, inst, dpi);
+        let settings = Settings::load();
+        let app = build(wnd, inst, dpi, &settings);
         APP.with(|a| _ = a.set(app));
         with_app(|a| {
             a.layout();
+            a.engine.set_interval(settings.interval);
+            a.engine.set_timeout(settings.timeout);
+            a.engine.set_ports(enabled(&settings.ports));
+            a.engine.set_check_ports(settings.check_ports);
             a.engine.start();
             a.refresh();
             a.message("Excel'de hücreleri kopyalayıp Ctrl+V ile yapıştırın ya da yukarıdan elle ekleyin");
@@ -149,7 +247,7 @@ pub fn run() {
     }
 }
 
-unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32) -> App {
+unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> App {
     let px = |v: i32| v * dpi / 96;
     let font = unsafe {
         let mut m = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
@@ -175,20 +273,30 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32) -> App {
     let toggle = child(button, "Durdur", tab, ID_TOGGLE, 80, 28);
     child(button, "Listeyi temizle", tab, ID_CLEAR, 105, 28);
     child(label, "   Aralık (sn):", 0, 0, 80, 16);
-    let interval = child(edit, "5", number, ID_INTERVAL, 45, 23);
+    let interval = child(edit, &settings.interval.to_string(), number, ID_INTERVAL, 45, 23);
     child(label, "   Zaman aşımı (ms):", 0, 0, 120, 16);
-    let timeout = child(edit, "1000", number, ID_TIMEOUT, 55, 23);
-    child(label, "", 0, 0, 4, 16);
-    let only_down = child(button, "Sadece erişilemeyenler", tab | BS_AUTOCHECKBOX as u32, ID_ONLY_DOWN, 170, 22);
+    let timeout = child(edit, &settings.timeout.to_string(), number, ID_TIMEOUT, 55, 23);
+    child(label, "   Göster:", 0, 0, 55, 16);
+    let filter = child(w!("COMBOBOX"), "", tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL, ID_FILTER, 140, 23);
+    for (name, ..) in FILTERS {
+        send(filter, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+    }
+    send(filter, CB_SETCURSEL, 0, 0);
+    unsafe { SetWindowPos(filter, null_mut(), 0, 0, px(140), px(200), SWP_NOMOVE | SWP_NOZORDER) };
     send(interval, EM_SETLIMITTEXT, 4, 0);
     send(timeout, EM_SETLIMITTEXT, 5, 0);
 
     x.set(px(8));
     y.set(px(42));
     child(label, " Elle ekle:", 0, 0, 62, 16);
-    let manual = child(edit, "", tab | ES_AUTOHSCROLL as u32, ID_MANUAL, 360, 23);
-    send(manual, EM_SETCUEBANNER, 1, w!("SRV01 10.0.0.1   veya   10.0.0.1   veya   SRV01") as isize);
+    let manual = child(edit, "", tab | ES_AUTOHSCROLL as u32, ID_MANUAL, 300, 23);
+    send(manual, EM_SETCUEBANNER, 1, w!("SRV01 10.0.0.1  veya  10.0.0.1  veya  10.0.0.0/24") as isize);
     child(button, "Ekle (Enter)", tab, ID_ADD, 95, 28);
+    let check_ports = child(button, "Portları kontrol et", tab | BS_AUTOCHECKBOX as u32, ID_CHECK_PORTS, 135, 22);
+    send(check_ports, BM_SETCHECK, if settings.check_ports { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+    child(button, "Portlar...", tab, ID_PORTS, 80, 28);
+    child(button, "Sütunlar", tab, ID_COLUMNS, 80, 28);
+    child(button, "Dışa aktar...", tab, ID_EXPORT, 100, 28);
 
     let list = child(
         WC_LISTVIEWW, "",
@@ -196,46 +304,126 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32) -> App {
     );
     let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_GRIDLINES;
     send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
-    for (i, (title, width, right)) in COLUMNS.iter().enumerate() {
-        let mut t = wide(title);
-        let c = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-            fmt: if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-            cx: px(*width),
-            pszText: t.as_mut_ptr(),
-            ..Default::default()
-        };
-        send(list, LVM_INSERTCOLUMNW, i, &raw const c as isize);
-    }
-
     let status = unsafe {
         CreateWindowExW(
             0, STATUSCLASSNAMEW, null(), WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
             0, 0, 0, 0, wnd, null_mut(), inst, null(),
         )
     };
-    let parts = [px(130), px(270), px(430), -1];
+    let parts = [px(100), px(200), px(330), px(460), -1];
     send(status, SB_SETPARTS, parts.len(), parts.as_ptr() as isize);
 
-    App {
+    let app = App {
         engine: Engine::new(net::Windows),
         dpi,
         wnd,
         list,
         status,
         toggle,
-        only_down,
+        filter,
+        check_ports,
+        font,
         interval,
         timeout,
         manual,
         toolbar_height: px(78),
         rows: RefCell::default(),
         version: Cell::new(0),
+        visible: RefCell::default(),
+        ports: RefCell::new(settings.ports.clone()),
+        decimal: locale(LOCALE_SDECIMAL, ","),
         sort: Cell::new(None),
+    };
+    let find = |key: &str| COLUMNS.iter().position(|c| c.key == key);
+    let mut columns: Vec<(usize, i32)> = Vec::new();
+    for (key, width) in &settings.columns {
+        if let Some(i) = find(key).filter(|i| columns.iter().all(|c| c.0 != *i)) {
+            columns.push((i, *width));
+        }
     }
+    if columns.is_empty() {
+        columns = COLUMNS.iter().enumerate().map(|(i, c)| (i, c.width)).collect();
+    }
+    app.set_columns(&columns);
+    app
+}
+
+fn enabled(ports: &[Port]) -> Vec<u16> {
+    ports.iter().filter(|p| p.enabled).map(|p| p.port).collect()
 }
 
 impl App {
+    /// Sütunları baştan kurar: COLUMNS içindeki yer ve 96 dpi'deki genişlik
+    fn set_columns(&self, columns: &[(usize, i32)]) {
+        while send(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+        *self.visible.borrow_mut() = columns.iter().map(|c| c.0).collect();
+        for (i, (col, width)) in columns.iter().enumerate() {
+            let c = &COLUMNS[*col];
+            let mut t = wide(c.title);
+            let c = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
+                fmt: if c.right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                cx: width * self.dpi / 96,
+                pszText: t.as_mut_ptr(),
+                ..Default::default()
+            };
+            send(self.list, LVM_INSERTCOLUMNW, i, &raw const c as isize);
+        }
+        self.show_sort_arrow();
+    }
+
+    /// Sütunlar ekrandaki sırayla (kullanıcı sürükleyip değiştirebilir)
+    fn columns(&self) -> Vec<(usize, i32)> {
+        let visible = self.visible.borrow().clone();
+        let mut order: Vec<i32> = (0..visible.len() as i32).collect();
+        send(self.list, LVM_GETCOLUMNORDERARRAY, order.len(), order.as_mut_ptr() as isize);
+        order
+            .into_iter()
+            .map(|i| (visible[i as usize], send(self.list, LVM_GETCOLUMNWIDTH, i as usize, 0) as i32 * 96 / self.dpi))
+            .collect()
+    }
+
+    fn toggle_column(&self, col: usize) {
+        let mut columns = self.columns();
+        if let Some(i) = columns.iter().position(|c| c.0 == col) {
+            if columns.len() == 1 {
+                self.message("En az bir sütun görünmeli");
+                return;
+            }
+            columns.remove(i);
+        } else {
+            let at = columns.iter().position(|c| c.0 > col).unwrap_or(columns.len());
+            columns.insert(at, (col, COLUMNS[col].width));
+        }
+        self.set_columns(&columns);
+        self.save();
+    }
+
+    fn save(&self) {
+        let number = |id, default| unsafe {
+            let mut ok = 0;
+            let v = GetDlgItemInt(self.wnd, id as i32, &mut ok, 0);
+            if ok != 0 && v > 0 { v } else { default }
+        };
+        let settings = Settings {
+            interval: number(ID_INTERVAL, 5),
+            timeout: number(ID_TIMEOUT, 1000),
+            check_ports: self.checks_ports(),
+            columns: self.columns().into_iter().map(|(c, w)| (COLUMNS[c].key.into(), w)).collect(),
+            ports: self.ports.borrow().clone(),
+        };
+        if !settings.save() {
+            self.message("Ayarlar kaydedilemedi: programın bulunduğu klasöre yazılamıyor");
+        }
+    }
+
+    fn checks_ports(&self) -> bool {
+        send(self.check_ports, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+
+    fn filter(&self) -> Filter {
+        FILTERS[(send(self.filter, CB_GETCURSEL, 0, 0) as usize).min(FILTERS.len() - 1)]
+    }
     fn layout(&self) {
         send(self.status, WM_SIZE, 0, 0);
         let (mut client, mut bar) = (RECT::default(), RECT::default());
@@ -248,7 +436,7 @@ impl App {
     }
 
     fn message(&self, s: &str) {
-        self.status_text(3, s);
+        self.status_text(4, s);
     }
 
     fn status_text(&self, part: usize, s: &str) {
@@ -266,11 +454,10 @@ impl App {
         self.status_text(0, &format!("Toplam: {total}"));
         self.status_text(1, &format!("Erişilen: {up}"));
         self.status_text(2, &format!("Erişilemeyen: {down}"));
+        self.status_text(3, &format!("Olası sorunlu: {}", all.iter().filter(|h| h.is_suspect()).count()));
 
         let mut rows = all;
-        if send(self.only_down, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
-            rows.retain(Host::is_down);
-        }
+        rows.retain(self.filter().1);
         if let Some((col, desc)) = self.sort.get() {
             rows.sort_by(|a, b| if desc { compare(b, a, col) } else { compare(a, b, col) });
         }
@@ -350,6 +537,7 @@ impl App {
                 self.paste();
             }
             b if ctrl && !editing && b == u16::from(b'C') => self.copy_rows(),
+            b if ctrl && b == u16::from(b'S') => self.export(),
             b if ctrl && !editing && b == u16::from(b'A') => self.set_state(usize::MAX, LVIS_SELECTED),
             VK_RETURN if focus == self.manual => self.add_manual(),
             VK_DELETE if !editing => self.delete_selected(),
@@ -367,9 +555,7 @@ impl App {
     }
 
     fn add_manual(&self) {
-        let mut buf = [0u16; 512];
-        let len = unsafe { GetWindowTextW(self.manual, buf.as_mut_ptr(), buf.len() as i32) };
-        let text = String::from_utf16_lossy(&buf[..len as usize]);
+        let text = window_text(self.manual);
         if text.trim().is_empty() {
             self.message("Eklemek için hostname ve/veya IP yazın");
         } else if self.add(parse::parse_typed(&text)) {
@@ -390,7 +576,7 @@ impl App {
             msg += &format!(", {} tekrar atlandı", result.duplicates);
         }
         if let Some(first) = parsed.skipped.first() {
-            let sample: String = first.chars().take(40).collect();
+            let sample: String = first.chars().take(70).collect();
             msg += &format!(", {} satır anlaşılamadı (ör. \"{sample}\")", parsed.skipped.len());
         }
         self.message(&msg);
@@ -398,27 +584,66 @@ impl App {
         parsed.skipped.is_empty()
     }
 
+    /// Listede görünen satır ve sütunlar, ekrandaki sırayla
+    fn table(&self, keep: impl Fn(&Host) -> bool) -> Table {
+        let columns = self.columns();
+        let ports = self.ports.borrow();
+        let rows = self.rows.borrow();
+        Table {
+            columns: columns.iter().map(|&(c, w)| (COLUMNS[c].title.into(), f64::from(w) / 6.5)).collect(),
+            rows: rows
+                .iter()
+                .filter(|h| keep(h))
+                .map(|h| (tone(h), columns.iter().map(|&(c, _)| (COLUMNS[c].value)(h, &ports)).collect()))
+                .collect(),
+        }
+    }
+
     fn copy_rows(&self) {
         let selected: HashSet<u64> = self.selected_ids().into_iter().collect();
-        let mut out = COLUMNS.map(|c| c.0).join("\t") + "\r\n";
-        let mut count = 0;
-        for h in self.rows.borrow().iter().filter(|h| selected.is_empty() || selected.contains(&h.id)) {
-            let cells: Vec<String> = (0..COLUMNS.len()).map(|c| cell(h, c)).collect();
-            out += &(cells.join("\t") + "\r\n");
-            count += 1;
+        let table = self.table(|h| selected.is_empty() || selected.contains(&h.id));
+        let html = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+        let data = [(CF_UNICODETEXT, unicode(&table.to_tsv(&self.decimal))), (html, table.to_clipboard_html(&self.decimal))];
+        self.copied(&data, &format!("{} satır kopyalandı, Excel'e yapıştırabilirsiniz", table.rows.len()));
+    }
+
+    fn export(&self) {
+        let table = self.table(|_| true);
+        if table.rows.is_empty() {
+            self.message("Dışa aktarılacak satır yok");
+            return;
         }
-        self.copied(&out, &format!("{count} satır kopyalandı, Excel'e yapıştırabilirsiniz"));
+        let [y, mo, d, h, mi, _] = net::Windows.now();
+        let Some(path) = ask_save_path(self.wnd, &format!("PingView {y}-{mo:02}-{d:02} {h:02}{mi:02}")) else { return };
+        let csv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+        let data = if csv { table.to_csv(&self.decimal, &locale(LOCALE_SLIST, ";")) } else { table.to_xlsx() };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.message(&match std::fs::write(&path, data) {
+            Ok(()) => format!("{} satır aktarıldı: {name}", table.rows.len()),
+            Err(_) => format!("{name} yazılamadı. Dosya Excel'de açıksa kapatıp tekrar deneyin"),
+        });
+    }
+
+    fn edit_ports(&self) {
+        let current = self.ports.borrow().clone();
+        if let Some(new) = ports_dialog::show(self.wnd, self.font, self.dpi, current) {
+            self.engine.set_ports(enabled(&new));
+            self.message(&format!("{} port kontrol edilecek", enabled(&new).len()));
+            *self.ports.borrow_mut() = new;
+            self.save();
+            self.force_refresh();
+        }
     }
 
     fn copy_ips(&self) {
         let selected: HashSet<u64> = self.selected_ids().into_iter().collect();
         let ips: Vec<String> =
-            self.rows.borrow().iter().filter(|h| selected.contains(&h.id)).map(|h| cell(h, 1)).filter(|s| !s.is_empty()).collect();
-        self.copied(&ips.join("\r\n"), &format!("{} IP kopyalandı", ips.len()));
+            self.rows.borrow().iter().filter(|h| selected.contains(&h.id)).filter_map(|h| h.ip).map(|i| i.to_string()).collect();
+        self.copied(&[(CF_UNICODETEXT, unicode(&ips.join("\r\n")))], &format!("{} IP kopyalandı", ips.len()));
     }
 
-    fn copied(&self, text: &str, ok: &str) {
-        let done = set_clipboard(self.wnd, text);
+    fn copied(&self, data: &[(u32, Vec<u8>)], ok: &str) {
+        let done = set_clipboard(self.wnd, data);
         self.message(if done { ok } else { "Panoya kopyalanamadı, tekrar deneyin" });
     }
 
@@ -453,7 +678,17 @@ impl App {
                 self.message("Liste temizlendi");
                 self.refresh();
             }
-            ID_ONLY_DOWN => self.force_refresh(),
+            ID_FILTER if code == CBN_SELCHANGE => self.force_refresh(),
+            ID_CHECK_PORTS => self.engine.set_check_ports(self.checks_ports()),
+            ID_PORTS => self.edit_ports(),
+            ID_COLUMNS => self.column_menu(true),
+            ID_EXPORT => self.export(),
+            ID_SCAN => {
+                let ids = self.selected_ids();
+                self.engine.scan_ports(&ids);
+                self.message(&format!("{} hostun portları kontrol ediliyor", ids.len()));
+            }
+            ID_COLUMN_FIRST.. => self.toggle_column(id - ID_COLUMN_FIRST),
             ID_COPY => self.copy_rows(),
             ID_COPY_IP => self.copy_ips(),
             ID_DELETE => self.delete_selected(),
@@ -476,17 +711,42 @@ impl App {
             Some((c, true)) if c == col => None,
             _ => Some((col, false)),
         });
+        self.show_sort_arrow();
+        self.force_refresh();
+    }
+
+    fn show_sort_arrow(&self) {
         let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
-        for (i, (_, _, right)) in COLUMNS.iter().enumerate() {
+        for (i, col) in self.visible.borrow().iter().enumerate() {
             let arrow = match self.sort.get() {
-                Some((c, desc)) if c == i => if desc { HDF_SORTDOWN } else { HDF_SORTUP },
+                Some((c, desc)) if c == *col => if desc { HDF_SORTDOWN } else { HDF_SORTUP },
                 _ => 0,
             };
-            let align = if *right { HDF_RIGHT } else { HDF_LEFT };
+            let align = if COLUMNS[*col].right { HDF_RIGHT } else { HDF_LEFT };
             let item = HDITEMW { mask: HDI_FORMAT, fmt: HDF_STRING | align | arrow, ..Default::default() };
             send(header, HDM_SETITEMW, i, &raw const item as isize);
         }
-        self.force_refresh();
+    }
+
+    /// Sütun ekle/çıkar menüsü; düğmenin altında ya da farenin yanında açılır.
+    fn column_menu(&self, at_button: bool) {
+        let visible = self.visible.borrow().clone();
+        unsafe {
+            let menu = CreatePopupMenu();
+            for (i, c) in COLUMNS.iter().enumerate() {
+                let checked = if visible.contains(&i) { MF_CHECKED } else { MF_UNCHECKED };
+                AppendMenuW(menu, MF_STRING | checked, ID_COLUMN_FIRST + i, wide(c.title).as_ptr());
+            }
+            let mut p = POINT::default();
+            GetCursorPos(&mut p);
+            if at_button {
+                let mut r = RECT::default();
+                GetWindowRect(GetDlgItem(self.wnd, ID_COLUMNS as i32), &mut r);
+                p = POINT { x: r.left, y: r.bottom };
+            }
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, self.wnd, null());
+            DestroyMenu(menu);
+        }
     }
 
     fn context_menu(&self) {
@@ -496,6 +756,7 @@ impl App {
             let menu = CreatePopupMenu();
             AppendMenuW(menu, need, ID_COPY, w!("Satırları kopyala\tCtrl+C"));
             AppendMenuW(menu, need, ID_COPY_IP, w!("IP adreslerini kopyala"));
+            AppendMenuW(menu, need, ID_SCAN, w!("Portları şimdi kontrol et"));
             AppendMenuW(menu, need, ID_DELETE, w!("Listeden sil\tDel"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, ID_PASTE, w!("Yapıştır\tCtrl+V"));
@@ -517,8 +778,12 @@ impl App {
                 let item = unsafe { &mut (*(l as *mut NMLVDISPINFOW)).item };
                 if item.mask & LVIF_TEXT != 0 && item.cchTextMax > 0 {
                     let rows = self.rows.borrow();
-                    let text = rows.get(item.iItem as usize).map(|h| cell(h, item.iSubItem as usize));
-                    let mut text: Vec<u16> = text.unwrap_or_default().encode_utf16().collect();
+                    let col = self.visible.borrow().get(item.iSubItem as usize).copied();
+                    let text = match (rows.get(item.iItem as usize), col) {
+                        (Some(h), Some(col)) => (COLUMNS[col].value)(h, &self.ports.borrow()).display(&self.decimal),
+                        _ => String::new(),
+                    };
+                    let mut text: Vec<u16> = text.encode_utf16().collect();
                     text.truncate(item.cchTextMax as usize - 1);
                     text.push(0);
                     unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), item.pszText, text.len()) };
@@ -531,11 +796,11 @@ impl App {
                     CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
                     CDDS_ITEMPREPAINT => {
                         if let Some(h) = self.rows.borrow().get(cd.nmcd.dwItemSpec) {
-                            if h.is_down() {
-                                cd.clrText = RED;
-                            } else if h.status == Status::Waiting {
-                                cd.clrText = GREY;
-                            }
+                            let rgb = tone(h).rgb();
+                            cd.clrText = match h.status {
+                                Status::Waiting => GREY,
+                                _ => rgb >> 16 | rgb & 0xFF00 | (rgb & 0xFF) << 16,
+                            };
                         }
                         CDRF_NEWFONT as LRESULT
                     }
@@ -543,24 +808,24 @@ impl App {
                 }
             }
             LVN_COLUMNCLICK => {
-                self.sort_by(unsafe { (*(l as *const NMLISTVIEW)).iSubItem } as usize);
+                let at = unsafe { (*(l as *const NMLISTVIEW)).iSubItem } as usize;
+                let col = self.visible.borrow().get(at).copied();
+                if let Some(col) = col {
+                    self.sort_by(col);
+                }
                 0
             }
             LVN_GETEMPTYMARKUP => {
                 let m = unsafe { &mut *(l as *mut NMLVEMPTYMARKUP) };
                 m.dwFlags = EMF_CENTERED;
-                let text = if send(self.only_down, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
-                    "Erişilemeyen host yok"
-                } else {
-                    "Excel'de hostname ve IP hücrelerini kopyalayıp buraya Ctrl+V ile yapıştırın ya da yukarıdan elle ekleyin"
+                let empty = self.filter().2;
+                let text = match empty {
+                    "" => "Excel'de hostname ve IP hücrelerini kopyalayıp buraya Ctrl+V ile yapıştırın ya da yukarıdan elle ekleyin",
+                    text => text,
                 };
                 let text = wide(text);
                 m.szMarkup[..text.len()].copy_from_slice(&text);
                 1
-            }
-            NM_RCLICK => {
-                self.context_menu();
-                0
             }
             _ => 0,
         }
@@ -572,12 +837,28 @@ unsafe extern "system" fn wndproc(wnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_SIZE => with_app(|a| { a.layout(); 0 }),
         WM_TIMER => with_app(|a| { a.refresh(); 0 }),
         WM_COMMAND => with_app(|a| { a.command(w & 0xffff, (w >> 16) as u32); 0 }),
+        // Sağ tık başlıktaysa sütunlar, listedeyse satır menüsü
+        WM_CONTEXTMENU => with_app(|a| {
+            let (mut r, mut p) = (RECT::default(), POINT::default());
+            unsafe {
+                GetWindowRect(send(a.list, LVM_GETHEADER, 0, 0) as HWND, &mut r);
+                GetCursorPos(&mut p);
+            }
+            let on_header = l != -1 && unsafe { PtInRect(&r, p) } != 0; // -1: klavyeden
+            if on_header {
+                a.column_menu(false);
+            } else if w == a.list as usize {
+                a.context_menu();
+            }
+            0
+        }),
         WM_NOTIFY => with_app(|a| unsafe { a.notify(l) }),
         WM_GETMINMAXINFO => with_app(|a| {
-            unsafe { (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 900 * a.dpi / 96, y: 300 * a.dpi / 96 } };
+            unsafe { (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 940 * a.dpi / 96, y: 300 * a.dpi / 96 } };
             0
         }),
         WM_DESTROY => {
+            with_app(App::save);
             unsafe { PostQuitMessage(0) };
             Some(0)
         }
@@ -586,57 +867,49 @@ unsafe extern "system" fn wndproc(wnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(wnd, msg, w, l) })
 }
 
-fn cell(h: &Host, col: usize) -> String {
-    let started = h.ok + h.failed > 0;
-    let num = |v: u32| if started { v.to_string() } else { String::new() };
-    let ok_only = |v: u32| if h.ok > 0 { v.to_string() } else { String::new() };
-    let decimal = |v: Option<f64>| v.map(|v| format!("{v:.1}").replace('.', ",")).unwrap_or_default();
-    match col {
-        0 => h.name.clone(),
-        1 => h.ip.map(|i| i.to_string()).unwrap_or_default(),
-        2 => match h.status {
-            Status::Waiting => "Bekliyor".into(),
-            Status::Up => "Erişiliyor".into(),
-            Status::DnsError => "DNS bulunamadı".into(),
-            Status::Failed(code) => net::error_text(code),
-        },
-        3 => h.last.map(|r| r.ms.to_string()).unwrap_or_default(),
-        4 => num(h.ok),
-        5 => num(h.failed),
-        6 => decimal(h.loss()),
-        7 => num(h.streak),
-        8 => decimal(h.avg()),
-        9 => ok_only(h.min_ms),
-        10 => ok_only(h.max_ms),
-        11 => h.last.map(|r| r.ttl.to_string()).unwrap_or_default(),
-        12 => stamp(h.last_ok),
-        13 => stamp(h.last_fail),
-        _ => String::new(),
-    }
-}
-
-fn stamp(s: Option<Stamp>) -> String {
-    s.map(|[y, mo, d, h, mi, s]| format!("{d:02}.{mo:02}.{y} {h:02}:{mi:02}:{s:02}")).unwrap_or_default()
-}
-
 fn compare(a: &Host, b: &Host, col: usize) -> Ordering {
     let float = |x: Option<f64>, y: Option<f64>| x.partial_cmp(&y).unwrap_or(Ordering::Equal);
-    match col {
-        0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        1 => a.ip.cmp(&b.ip),
-        2 => a.status.cmp(&b.status),
-        3 => a.last.map(|r| r.ms).cmp(&b.last.map(|r| r.ms)),
-        4 => a.ok.cmp(&b.ok),
-        5 => a.failed.cmp(&b.failed),
-        6 => float(a.loss(), b.loss()),
-        7 => a.streak.cmp(&b.streak),
-        8 => float(a.avg(), b.avg()),
-        9 => a.min_ms.cmp(&b.min_ms),
-        10 => a.max_ms.cmp(&b.max_ms),
-        11 => a.last.map(|r| r.ttl).cmp(&b.last.map(|r| r.ttl)),
-        12 => a.last_ok.cmp(&b.last_ok),
+    match COLUMNS[col].key {
+        "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        "ip" => a.ip.cmp(&b.ip),
+        "status" => (a.status, !a.is_suspect()).cmp(&(b.status, !b.is_suspect())),
+        "ms" => a.last.map(|r| r.ms).cmp(&b.last.map(|r| r.ms)),
+        "open" => a.open_ports.len().cmp(&b.open_ports.len()).then_with(|| a.open_ports.cmp(&b.open_ports)),
+        "lost" => a.lost_ports.len().cmp(&b.lost_ports.len()),
+        "ok" => a.ok.cmp(&b.ok),
+        "failed" => a.failed.cmp(&b.failed),
+        "loss" => float(a.loss(), b.loss()),
+        "streak" => a.streak.cmp(&b.streak),
+        "avg" => float(a.avg(), b.avg()),
+        "min" => a.min_ms.cmp(&b.min_ms),
+        "max" => a.max_ms.cmp(&b.max_ms),
+        "ttl" => a.last.map(|r| r.ttl).cmp(&b.last.map(|r| r.ttl)),
+        "last_ok" => a.last_ok.cmp(&b.last_ok),
         _ => a.last_fail.cmp(&b.last_fail),
     }
+}
+
+/// Uzantısı .xlsx veya .csv olan kayıt yeri sorar.
+fn ask_save_path(wnd: HWND, name: &str) -> Option<PathBuf> {
+    let mut file = wide(name);
+    file.resize(1024, 0);
+    let filter = wide("Excel çalışma kitabı (*.xlsx)\0*.xlsx\0CSV (*.csv)\0*.csv\0");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: wnd,
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrDefExt: w!("xlsx"),
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file.iter().position(|&u| u == 0).unwrap_or(file.len());
+    Some(String::from_utf16_lossy(&file[..len]).into())
 }
 
 /// Excel veya bir RDP oturumu panoyu kısa süre kilitleyebilir; birkaç kez dener.
@@ -669,18 +942,26 @@ fn clipboard_text(wnd: HWND) -> Option<String> {
     }
 }
 
-fn set_clipboard(wnd: HWND, text: &str) -> bool {
-    let units = wide(text);
+fn unicode(s: &str) -> Vec<u8> {
+    wide(s).into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+fn set_clipboard(wnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
+    if !open_clipboard(wnd) {
+        return false;
+    }
     unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
-        if mem.is_null() || !open_clipboard(wnd) {
-            return false;
-        }
-        let ptr = GlobalLock(mem).cast::<u16>();
-        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-        GlobalUnlock(mem);
         EmptyClipboard();
-        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        let ok = formats.iter().all(|(format, data)| {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            if mem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(mem).cast::<u8>();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            GlobalUnlock(mem);
+            !SetClipboardData(*format, mem).is_null()
+        });
         CloseClipboard();
         ok
     }
