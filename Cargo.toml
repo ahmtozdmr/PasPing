@@ -1,0 +1,24 @@
+[package]
+name = "pingview"
+version = "0.2.0"
+edition = "2024"
+description = "Excel'den yapıştırılan hostname/IP listesine sürekli ping atan küçük Windows aracı"
+license = "MIT"
+repository = "https://github.com/ahmtozdmr/PingView"
+
+[dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper",
+  "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory",
+  "Win32_System_SystemInformation", "Win32_UI_Controls", "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_IO"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

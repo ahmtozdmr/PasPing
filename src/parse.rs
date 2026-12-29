@@ -1,0 +1,305 @@
+//! Excel'den (veya herhangi bir metinden) yapıştırılan listeyi host kayıtlarına çevirir.
+
+use std::net::Ipv4Addr;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    /// `None` ise adres, hostname üzerinden DNS ile bulunur.
+    pub ip: Option<Ipv4Addr>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub entries: Vec<Entry>,
+    /// Anlaşılamayan satırlar (kullanıcıya gösterilir).
+    pub skipped: Vec<String>,
+}
+
+pub fn parse(text: &str) -> Parsed {
+    let mut out = Parsed::default();
+    let mut cols = Columns::default();
+    let mut first = true;
+
+    for row in split_rows(text) {
+        if row.iter().all(|c| c.is_empty()) {
+            continue;
+        }
+        if std::mem::take(&mut first)
+            && let Some(header) = Columns::from_header(&row)
+        {
+            cols = header;
+            continue;
+        }
+        if !parse_row(&row, cols, &mut out.entries) {
+            out.skipped.push(row.join(" "));
+        }
+    }
+    out
+}
+
+/// Elle yazılan tek satır. "10.0.0.1, 10.0.0.2" gibi yalnızca IP'lerden oluşan satır ayrı hostlardır.
+pub fn parse_typed(text: &str) -> Parsed {
+    let words: Vec<&str> = text.split([' ', ',', ';', '\t']).filter(|w| !w.is_empty()).collect();
+    if words.iter().all(|w| parse_ip(w).is_some()) {
+        return parse(&words.join("\n"));
+    }
+    parse(text)
+}
+
+fn parse_row(row: &[String], cols: Columns, out: &mut Vec<Entry>) -> bool {
+    let at = |i: Option<usize>| i.and_then(|i| row.get(i)).filter(|c| !c.is_empty());
+
+    // Önce başlıktaki IP sütunu, sonra tamamı IP olan ilk hücre, en son içinde IP geçen hücre.
+    let ip_cell = at(cols.ip)
+        .filter(|c| !ips_in(c).is_empty())
+        .or_else(|| row.iter().find(|c| parse_ip(c).is_some()))
+        .or_else(|| row.iter().find(|c| !ips_in(c).is_empty()));
+
+    let is_name = |c: &&String| !c.is_empty() && ips_in(c).is_empty() && !looks_like_ip(c);
+    let name = at(cols.host)
+        .filter(is_name)
+        .or_else(|| row.iter().filter(is_name).find(|c| !is_number(c)))
+        .cloned();
+
+    if let Some(cell) = ip_cell {
+        let name = name.unwrap_or_default();
+        out.extend(ips_in(cell).into_iter().map(|ip| Entry { name: name.clone(), ip: Some(ip) }));
+        return true;
+    }
+    // Hatalı yazılmış bir IP varsa sessizce hostname'e dönme; satırı bildir.
+    if row.iter().any(|c| looks_like_ip(c)) {
+        return false;
+    }
+    match name {
+        Some(name) if is_hostname(&name) => {
+            out.push(Entry { name, ip: None });
+            true
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Columns {
+    host: Option<usize>,
+    ip: Option<usize>,
+}
+
+impl Columns {
+    fn from_header(row: &[String]) -> Option<Self> {
+        const HOST: &[&str] = &["hostname", "host name", "host adi", "sunucu adi", "cihaz adi", "bilgisayar adi", "computer name", "server name", "device name"];
+        const HOST_WEAK: &[&str] = &["host", "sunucu", "server", "cihaz", "device", "bilgisayar", "computer", "ad", "adi", "isim", "name"];
+        const IP: &[&str] = &["ip", "ip adresi", "ip adres", "ip address", "ipadresi", "ipaddress", "ipv4", "ip no"];
+
+        if row.iter().any(|c| !ips_in(c).is_empty()) {
+            return None;
+        }
+        let keys: Vec<String> = row.iter().map(|c| normalize(c)).collect();
+        let find = |words: &[&str]| keys.iter().position(|k| words.contains(&k.as_str()));
+        let (strong, weak, ip) = (find(HOST), find(HOST_WEAK), find(IP));
+        // "server" gibi tek başına bir kelime gerçek bir hostname olabilir; başlık sayma.
+        if strong.is_none() && ip.is_none() {
+            return None;
+        }
+        Some(Self { host: strong.or(weak), ip })
+    }
+}
+
+fn normalize(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            '\u{307}' => None,
+            'ı' => Some('i'),
+            '_' | '-' => Some(' '),
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Metni satır ve hücrelere böler. Excel, içinde satır sonu olan hücreleri tırnak içine alır.
+fn split_rows(text: &str) -> Vec<Vec<String>> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = text.as_str();
+    let mut line = String::new();
+    let mut field_start = true;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' && field_start && let Some((cell, len)) = quoted(rest) {
+            line.push_str(&cell);
+            rest = &rest[len..];
+            field_start = false;
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        field_start = matches!(c, '\t' | '\n' | ',' | ';');
+        if c == '\n' {
+            lines.push(std::mem::take(&mut line));
+        } else {
+            line.push(c);
+        }
+    }
+    lines.push(line);
+    lines.iter().map(|l| split_cells(l)).collect()
+}
+
+/// `"..."` hücresini çözer; hücrenin ardından ayraç gelmiyorsa tırnak sıradan karakterdir.
+fn quoted(s: &str) -> Option<(String, usize)> {
+    let mut cell = String::new();
+    let mut it = s.char_indices().skip(1).peekable();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '"' if it.peek().is_some_and(|&(_, n)| n == '"') => {
+                it.next();
+                cell.push('"');
+            }
+            '"' => {
+                let ends = it.peek().is_none_or(|&(_, n)| matches!(n, '\t' | '\n' | ',' | ';'));
+                return ends.then_some((cell, i + 1));
+            }
+            '\n' | '\t' => cell.push(' '),
+            c => cell.push(c),
+        }
+    }
+    None
+}
+
+fn split_cells(line: &str) -> Vec<String> {
+    let clean = |s: &str| {
+        s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}')).to_string()
+    };
+    for sep in ['\t', ';', ','] {
+        if line.contains(sep) {
+            return line.split(sep).map(clean).collect();
+        }
+    }
+    // Boşlukla ayrılmış: "10.0.0.1 Ana Sunucu" ya da "SRV01 10.0.0.1"
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let Some(i) = words.iter().position(|w| parse_ip(w).is_some()) {
+        let name: Vec<&str> = words.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, w)| *w).collect();
+        return vec![name.join(" "), words[i].to_string()];
+    }
+    vec![clean(line)]
+}
+
+fn ips_in(cell: &str) -> Vec<Ipv4Addr> {
+    cell.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')).filter_map(parse_ip).collect()
+}
+
+/// `10.0.0.1`, `010.000.000.001`, `10.0.0.1/24` ve `10.0.0.1:443` biçimlerini kabul eder.
+fn parse_ip(s: &str) -> Option<Ipv4Addr> {
+    let s = s.split(['/', ':']).next()?;
+    let mut octets = [0u8; 4];
+    let mut parts = s.split('.');
+    for o in &mut octets {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *o = p.parse().ok()?;
+    }
+    // 224 ve üzeri: multicast, broadcast, alt ağ maskeleri. 0.x: geçersiz hedef.
+    (parts.next().is_none() && (1..224).contains(&octets[0])).then(|| octets.into())
+}
+
+fn is_number(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn looks_like_ip(s: &str) -> bool {
+    s.contains('.') && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'/' | b':'))
+}
+
+fn is_hostname(s: &str) -> bool {
+    s.len() <= 253
+        && s.bytes().any(|b| b.is_ascii_alphanumeric())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(text: &str) -> Vec<(String, String)> {
+        let p = parse(text);
+        assert_eq!(p.skipped, Vec::<String>::new());
+        p.entries.into_iter().map(|e| (e.name, e.ip.map(|i| i.to_string()).unwrap_or_default())).collect()
+    }
+    fn want(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn excel_two_columns() {
+        assert_eq!(pairs("SRV01\t10.0.0.1\r\nSRV02\t10.0.0.2\r\n"), want(&[("SRV01", "10.0.0.1"), ("SRV02", "10.0.0.2")]));
+    }
+
+    #[test]
+    fn reversed_columns_and_other_separators() {
+        for t in ["10.0.0.1\tSRV01", "SRV01,10.0.0.1", "SRV01;10.0.0.1", "SRV01, 10.0.0.1", "SRV01 10.0.0.1", "10.0.0.1 SRV01", "\u{a0}SRV01\u{a0}\t 10.0.0.1 "] {
+            assert_eq!(pairs(t), want(&[("SRV01", "10.0.0.1")]), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn single_column() {
+        assert_eq!(pairs("10.0.0.1\nsrv02.example.com\n\n"), want(&[("", "10.0.0.1"), ("srv02.example.com", "")]));
+    }
+
+    #[test]
+    fn header_is_skipped_and_picks_columns() {
+        assert_eq!(pairs("Hostname\tIP\nSRV01\t10.0.0.1"), want(&[("SRV01", "10.0.0.1")]));
+        assert_eq!(pairs("SUNUCU ADI\tİP ADRESİ\nSRV01\t10.0.0.1"), want(&[("SRV01", "10.0.0.1")]));
+        assert_eq!(
+            pairs("Gateway\tLokasyon\tHostname\tIP Address\n10.0.0.254\tMerkez\tSRV01\t10.0.0.1"),
+            want(&[("SRV01", "10.0.0.1")])
+        );
+        assert_eq!(pairs("server\nclient"), want(&[("server", ""), ("client", "")]));
+    }
+
+    #[test]
+    fn row_numbers_and_masks_are_ignored() {
+        assert_eq!(pairs("1\tSRV01\t255.255.255.0\t10.0.0.1"), want(&[("SRV01", "10.0.0.1")]));
+    }
+
+    #[test]
+    fn ip_notations() {
+        assert_eq!(
+            pairs("a\t10.0.0.1/24\nb\t10.0.0.2:443\nc\t010.000.000.003"),
+            want(&[("a", "10.0.0.1"), ("b", "10.0.0.2"), ("c", "10.0.0.3")])
+        );
+    }
+
+    #[test]
+    fn multi_line_cell_gives_one_entry_per_ip() {
+        assert_eq!(pairs("SRV01\t\"10.0.0.1\n10.0.0.2\"\nSRV02\t10.0.0.3"), want(&[("SRV01", "10.0.0.1"), ("SRV01", "10.0.0.2"), ("SRV02", "10.0.0.3")]));
+    }
+
+    #[test]
+    fn stray_quote_does_not_swallow_lines() {
+        assert_eq!(pairs("\"SRV01\t10.0.0.1\nSRV02\t10.0.0.2"), want(&[("\"SRV01", "10.0.0.1"), ("SRV02", "10.0.0.2")]));
+    }
+
+    #[test]
+    fn missing_ip_falls_back_to_hostname() {
+        assert_eq!(pairs("SRV01\t"), want(&[("SRV01", "")]));
+    }
+
+    #[test]
+    fn typed_line() {
+        let typed = |t| parse_typed(t).entries.into_iter().map(|e| (e.name, e.ip.map(|i| i.to_string()).unwrap_or_default())).collect::<Vec<_>>();
+        assert_eq!(typed("10.0.0.1"), want(&[("", "10.0.0.1")]));
+        assert_eq!(typed(" SRV01 10.0.0.1 "), want(&[("SRV01", "10.0.0.1")]));
+        assert_eq!(typed("srv01.example.com"), want(&[("srv01.example.com", "")]));
+        assert_eq!(typed("10.0.0.1, 10.0.0.2 10.0.0.3"), want(&[("", "10.0.0.1"), ("", "10.0.0.2"), ("", "10.0.0.3")]));
+        assert_eq!(parse_typed("10.0.0.300").skipped, ["10.0.0.300"]);
+    }
+
+    #[test]
+    fn bad_rows_are_reported() {
+        let p = parse("SRV01\t10.0.0.300\nbu bir not\nSRV02\t10.0.0.2");
+        assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.skipped, ["SRV01 10.0.0.300", "bu bir not"]);
+    }
+}
