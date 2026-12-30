@@ -1,4 +1,4 @@
-//! Ayarlar programın yanındaki PingView.ini dosyasında tutulur (portable).
+//! Ayarlar programın yanındaki PasPing.ini dosyasında tutulur (portable).
 
 use std::path::PathBuf;
 
@@ -20,17 +20,19 @@ impl Default for Settings {
     }
 }
 
-fn path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.with_file_name("PingView.ini"))
+fn path(name: &str) -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name(name))
 }
 
 impl Settings {
     pub fn load() -> Self {
-        path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
+        // Programın adı 0.4'e kadar PingView'dı; o ayarlar da okunur.
+        let read = |name| std::fs::read_to_string(path(name)?).ok();
+        read("PasPing.ini").or_else(|| read("PingView.ini")).map(|t| Self::parse(&t)).unwrap_or_default()
     }
 
     pub fn save(&self) -> bool {
-        path().is_some_and(|p| std::fs::write(p, self.format()).is_ok())
+        path("PasPing.ini").is_some_and(|p| std::fs::write(p, self.format()).is_ok())
     }
 
     fn parse(text: &str) -> Self {

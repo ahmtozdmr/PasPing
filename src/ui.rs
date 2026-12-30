@@ -5,8 +5,8 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
@@ -14,20 +14,26 @@ use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL, LOCALE
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::System::DataExchange::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, SetDllDirectoryW};
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+use crate::book::{Fill, Workbook};
+use crate::dialog::Owner;
 use crate::engine::{Engine, Host, Net, Status};
 use crate::export::{Table, Tone, Value};
 use crate::ports::{self, Port};
 use crate::settings::Settings;
-use crate::{net, parse, ports_dialog};
+use crate::{columns_dialog, net, parse, ports_dialog};
+
+const TITLE: &str = concat!("PasPing ", env!("CARGO_PKG_VERSION"));
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
 const ID_PASTE: usize = 101;
 const ID_TOGGLE: usize = 102;
@@ -47,11 +53,19 @@ const ID_PORTS: usize = 115;
 const ID_COLUMNS: usize = 116;
 const ID_EXPORT: usize = 117;
 const ID_SCAN: usize = 118;
+const ID_IMPORT: usize = 119;
+const ID_RESET: usize = 120;
+const ID_LINK: usize = 121;
+const ID_EXPORT_BOOK: usize = 122;
+const ID_EXPORT_BOOK_CLEAR: usize = 123;
+const ID_EXPORT_LIST: usize = 124;
 /// Sütun menüsünde her sütun için bir kimlik
 const ID_COLUMN_FIRST: usize = 300;
 
 const CF_UNICODETEXT: u32 = 13;
 
+/// Sağ üstteki sürüm ve GitHub bağlantısının genişliği
+const LINK_WIDTH: i32 = 150;
 const GREY: COLORREF = 0x0080_8080;
 
 struct Column {
@@ -142,6 +156,7 @@ struct App {
     filter: HWND,
     check_ports: HWND,
     font: HFONT,
+    link: HWND,
     interval: HWND,
     timeout: HWND,
     manual: HWND,
@@ -151,6 +166,8 @@ struct App {
     /// Listedeki sütunların COLUMNS içindeki yerleri (eklenme sırasıyla)
     visible: RefCell<Vec<usize>>,
     ports: RefCell<Vec<Port>>,
+    /// İçe aktarılan Excel ve yolu; sonuçları boyanmış olarak geri verilir.
+    book: RefCell<Option<(Workbook, PathBuf)>>,
     decimal: String,
     /// Sütun ve azalan mı; `None` ise yapıştırma sırası
     sort: Cell<Option<(usize, bool)>>,
@@ -189,15 +206,16 @@ fn locale(what: u32, default: &str) -> String {
 
 pub fn run() {
     unsafe {
+        SetDllDirectoryW(w!("")); // DLL'ler çalışma klasöründen yüklenmesin
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32); // dosya kaydetme penceresi için
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
         };
         InitCommonControlsEx(&icc);
 
         let inst = GetModuleHandleW(null());
-        let class = w!("PingViewMain");
+        let class = w!("PasPingMain");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -212,7 +230,7 @@ pub fn run() {
 
         let dpi = GetDpiForSystem() as i32;
         let wnd = CreateWindowExW(
-            0, class, w!("PingView"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            0, class, wide(TITLE).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT,
             (1300 * dpi / 96).min(GetSystemMetrics(SM_CXSCREEN) * 95 / 100), 640 * dpi / 96,
             null_mut(), null_mut(), inst, null(),
@@ -228,9 +246,10 @@ pub fn run() {
             a.engine.set_check_ports(settings.check_ports);
             a.engine.start();
             a.refresh();
-            a.message("Excel'de hücreleri kopyalayıp Ctrl+V ile yapıştırın ya da yukarıdan elle ekleyin");
+            a.message("Ctrl+V ile yapıştırın, elle ekleyin ya da Excel dosyası bırakın");
             SetFocus(a.list);
         });
+        DragAcceptFiles(wnd, 1);
         SetTimer(wnd, 1, 500, None);
         ShowWindow(wnd, SW_SHOWDEFAULT);
 
@@ -271,6 +290,7 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> Ap
 
     child(button, "Yapıştır (Ctrl+V)", tab, ID_PASTE, 125, 28);
     let toggle = child(button, "Durdur", tab, ID_TOGGLE, 80, 28);
+    child(button, "Sıfırla", tab, ID_RESET, 70, 28);
     child(button, "Listeyi temizle", tab, ID_CLEAR, 105, 28);
     child(label, "   Aralık (sn):", 0, 0, 80, 16);
     let interval = child(edit, &settings.interval.to_string(), number, ID_INTERVAL, 45, 23);
@@ -289,14 +309,16 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> Ap
     x.set(px(8));
     y.set(px(42));
     child(label, " Elle ekle:", 0, 0, 62, 16);
-    let manual = child(edit, "", tab | ES_AUTOHSCROLL as u32, ID_MANUAL, 300, 23);
-    send(manual, EM_SETCUEBANNER, 1, w!("SRV01 10.0.0.1  veya  10.0.0.1  veya  10.0.0.0/24") as isize);
+    let manual = child(edit, "", tab | ES_AUTOHSCROLL as u32, ID_MANUAL, 250, 23);
+    send(manual, EM_SETCUEBANNER, 1, w!("SRV01 10.0.0.1 ya da 10.0.0.0/24") as isize);
     child(button, "Ekle (Enter)", tab, ID_ADD, 95, 28);
     let check_ports = child(button, "Portları kontrol et", tab | BS_AUTOCHECKBOX as u32, ID_CHECK_PORTS, 135, 22);
     send(check_ports, BM_SETCHECK, if settings.check_ports { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
     child(button, "Portlar...", tab, ID_PORTS, 80, 28);
     child(button, "Sütunlar", tab, ID_COLUMNS, 80, 28);
+    child(button, "İçe aktar...", tab, ID_IMPORT, 95, 28);
     child(button, "Dışa aktar...", tab, ID_EXPORT, 100, 28);
+    let link = child(WC_LINK, &format!("<a>{TITLE} - GitHub</a>"), tab, ID_LINK, LINK_WIDTH, 18);
 
     let list = child(
         WC_LISTVIEWW, "",
@@ -310,7 +332,7 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> Ap
             0, 0, 0, 0, wnd, null_mut(), inst, null(),
         )
     };
-    let parts = [px(100), px(200), px(330), px(460), -1];
+    let parts = [px(230), px(330), px(460), px(590), px(720), -1];
     send(status, SB_SETPARTS, parts.len(), parts.as_ptr() as isize);
 
     let app = App {
@@ -323,6 +345,7 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> Ap
         filter,
         check_ports,
         font,
+        link,
         interval,
         timeout,
         manual,
@@ -331,6 +354,7 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> Ap
         version: Cell::new(0),
         visible: RefCell::default(),
         ports: RefCell::new(settings.ports.clone()),
+        book: RefCell::default(),
         decimal: locale(LOCALE_SDECIMAL, ","),
         sort: Cell::new(None),
     };
@@ -431,12 +455,17 @@ impl App {
             GetClientRect(self.wnd, &mut client);
             GetWindowRect(self.status, &mut bar);
             let height = client.bottom - self.toolbar_height - (bar.bottom - bar.top);
+            // Bağlantı sağ üstte durur; pencere darsa üstteki kutulara binmesin diye gizlenir.
+            let px = |v: i32| v * self.dpi / 96;
+            let left = client.right - px(LINK_WIDTH + 8);
+            SetWindowPos(self.link, null_mut(), left, px(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            ShowWindow(self.link, if left > px(945) { SW_SHOW } else { SW_HIDE });
             MoveWindow(self.list, 0, self.toolbar_height, client.right, height.max(0), 1);
         }
     }
 
     fn message(&self, s: &str) {
-        self.status_text(4, s);
+        self.status_text(5, s);
     }
 
     fn status_text(&self, part: usize, s: &str) {
@@ -448,13 +477,22 @@ impl App {
         let Some((version, all)) = self.engine.snapshot(self.version.get()) else { return };
         self.version.set(version);
 
-        let total = all.len();
-        let up = all.iter().filter(|h| h.status == Status::Up).count();
-        let down = all.iter().filter(|h| h.is_down()).count();
-        self.status_text(0, &format!("Toplam: {total}"));
+        let count = |f: fn(&Host) -> bool| all.iter().filter(|h| f(h)).count();
+        let (total, waiting) = (all.len(), count(|h| h.status == Status::Waiting));
+        let up = count(|h| h.status == Status::Up);
+        // Her host en az bir kez sonuç verince ilk tur tamamdır.
+        let done = total - waiting;
+        self.status_text(0, &match total {
+            0 => "Liste boş".into(),
+            _ if !self.engine.is_running() => format!("Durduruldu: {done} / {total}"),
+            _ if waiting == 0 => format!("Tamamlandı: {total} / {total}"),
+            _ => format!("Kontrol ediliyor: {done} / {total} (%{})", done * 100 / total),
+        });
         self.status_text(1, &format!("Erişilen: {up}"));
-        self.status_text(2, &format!("Erişilemeyen: {down}"));
-        self.status_text(3, &format!("Olası sorunlu: {}", all.iter().filter(|h| h.is_suspect()).count()));
+        self.status_text(2, &format!("Erişilemeyen: {}", count(Host::is_down)));
+        self.status_text(3, &format!("Olası sorunlu: {}", count(Host::is_suspect)));
+        let scanned = count(|h| h.status == Status::Up && h.ports_checked);
+        self.status_text(4, &if self.checks_ports() { format!("Portlar: {scanned} / {up}") } else { "Portlar: kapalı".into() });
 
         let mut rows = all;
         rows.retain(self.filter().1);
@@ -538,6 +576,7 @@ impl App {
             }
             b if ctrl && !editing && b == u16::from(b'C') => self.copy_rows(),
             b if ctrl && b == u16::from(b'S') => self.export(),
+            b if ctrl && b == u16::from(b'O') => self.import(),
             b if ctrl && !editing && b == u16::from(b'A') => self.set_state(usize::MAX, LVIS_SELECTED),
             VK_RETURN if focus == self.manual => self.add_manual(),
             VK_DELETE if !editing => self.delete_selected(),
@@ -607,17 +646,147 @@ impl App {
         self.copied(&data, &format!("{} satır kopyalandı, Excel'e yapıştırabilirsiniz", table.rows.len()));
     }
 
+    fn import(&self) {
+        if let Some(path) = ask_path(self.wnd, None, "Excel dosyası (*.xlsx, *.xlsm)\0*.xlsx;*.xlsm\0", "xlsx") {
+            self.open_book(path);
+        }
+    }
+
+    /// Dosyadaki IP'leri listeye ekler; dosya, sonuçlarıyla geri verilmek üzere bellekte kalır.
+    fn open_book(&self, path: PathBuf) {
+        const LIMIT: u64 = 200 << 20;
+        unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) };
+        let data = match std::fs::metadata(&path) {
+            Ok(m) if m.len() > LIMIT => return self.warn("Dosya çok büyük (en fazla 200 MB)."),
+            _ => std::fs::read(&path),
+        };
+        let Ok(data) = data else { return self.warn(&format!("Dosya okunamadı: {}", path.display())) };
+        let mut book = match Workbook::open(data) {
+            Ok(book) => book,
+            Err(reason) => return self.warn(reason),
+        };
+        match book.columns.len() {
+            0 => return self.warn("Dosyanın hücrelerinde IP adresi bulunamadı."),
+            1 => {}
+            _ => {
+                if !columns_dialog::show(self.owner(), &mut book.columns) {
+                    return;
+                }
+            }
+        }
+        let mut entries = book.entries();
+        let found = entries.len();
+        // Listede başka bir adla duran IP yeniden eklenmez.
+        let listed: HashSet<_> = self.hosts().iter().filter_map(|h| h.ip).collect();
+        entries.retain(|e| e.ip.is_none_or(|ip| !listed.contains(&ip)));
+        if self.engine.add(entries).added > 0 {
+            self.engine.start();
+            self.update_toggle();
+        }
+        self.message(&format!("{}: {found} IP bulundu. Sonuçlar gelince \"Dışa aktar...\" ile boyanmış kopyasını alın", file_name(&path)));
+        *self.book.borrow_mut() = Some((book, path));
+        self.refresh();
+    }
+
+    /// Pencereye bırakılan dosyalar
+    fn dropped(&self, drop: HDROP) {
+        let mut buf = [0u16; 1024];
+        let (count, len) = unsafe {
+            let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
+            let len = DragQueryFileW(drop, 0, buf.as_mut_ptr(), buf.len() as u32);
+            DragFinish(drop);
+            SetForegroundWindow(self.wnd);
+            (count, len as usize)
+        };
+        // Küçük bir pencere açıkken bırakılan dosya beklemez.
+        if unsafe { IsWindowEnabled(self.wnd) } == 0 {
+            return;
+        }
+        match count {
+            0 => {}
+            1 => self.open_book(from_wide(&buf[..len])),
+            _ => self.warn("Bir seferde bir Excel dosyası bırakın."),
+        }
+    }
+
+    fn warn(&self, text: &str) {
+        unsafe { MessageBoxW(self.wnd, wide(text).as_ptr(), wide(TITLE).as_ptr(), MB_ICONWARNING) };
+    }
+
+    fn owner(&self) -> Owner {
+        Owner { wnd: self.wnd, font: self.font, dpi: self.dpi }
+    }
+
+    /// Süzgeçten bağımsız bütün hostlar
+    fn hosts(&self) -> Vec<Host> {
+        self.engine.snapshot(0).map(|s| s.1).unwrap_or_default()
+    }
+
+    /// İçe aktarılmış Excel varsa hangisinin istendiğini sorar.
     fn export(&self) {
+        let name = self.book.borrow().as_ref().map(|(_, path)| file_name(path));
+        let Some(name) = name else { return self.export_list() };
+        unsafe {
+            let menu = CreatePopupMenu();
+            let title = wide(&format!("Excel'i boyanmış olarak: {}", name.replace('&', "&&")));
+            AppendMenuW(menu, MF_STRING, ID_EXPORT_BOOK, title.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_EXPORT_BOOK_CLEAR, w!("Excel'i boyanmış olarak, satırlardaki eski renkleri silerek"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, ID_EXPORT_LIST, w!("Ekrandaki listeyi"));
+            self.menu_under(menu, ID_EXPORT);
+        }
+    }
+
+    fn export_book(&self, clear: bool) {
+        let Some(source) = self.book.borrow().as_ref().map(|(_, path)| path.clone()) else { return };
+        let macros = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsm"));
+        let (kind, filter) = if macros { ("xlsm", "Excel (*.xlsm)\0*.xlsm\0") } else { ("xlsx", "Excel (*.xlsx)\0*.xlsx\0") };
+        let name = format!("{} - sonuç.{kind}", source.file_stem().unwrap_or_default().to_string_lossy());
+        let Some(path) = ask_path(self.wnd, Some(&name), filter, kind) else { return };
+        let same = match (std::fs::canonicalize(&path), std::fs::canonicalize(&source)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            return self.warn("Özgün dosyanın üstüne yazılmaz; başka bir ad verin.");
+        }
+        let mut results: HashMap<_, Fill> = HashMap::new();
+        for h in self.hosts() {
+            let fill = match tone(&h) {
+                Tone::Good => Fill::Green,
+                Tone::Warn => Fill::Amber,
+                Tone::Bad => Fill::Red,
+                Tone::Normal => continue,
+            };
+            if let Some(ip) = h.ip {
+                results.entry(ip).and_modify(|f| *f = fill.max(*f)).or_insert(fill);
+            }
+        }
+        unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) };
+        let painted = self.book.borrow().as_ref().and_then(|(book, _)| book.painted(&results, clear));
+        let Some(p) = painted else {
+            return self.warn("Bu dosya boyanamadı: biçim bilgisi okunamadı. Excel'de yeniden kaydedip deneyin.");
+        };
+        if std::fs::write(&path, &p.data).is_err() {
+            return self.warn("Dosya yazılamadı. Excel'de açıksa kapatıp yeniden deneyin.");
+        }
+        let blank = if p.blank > 0 { format!(", {} hücrenin sonucu yok", p.blank) } else { String::new() };
+        self.message(&format!("Kaydedildi: {} yeşil, {} turuncu, {} kırmızı hücre{blank}: {}", p.green, p.amber, p.red, file_name(&path)));
+    }
+
+    fn export_list(&self) {
         let table = self.table(|_| true);
         if table.rows.is_empty() {
             self.message("Dışa aktarılacak satır yok");
             return;
         }
         let [y, mo, d, h, mi, _] = net::Windows.now();
-        let Some(path) = ask_save_path(self.wnd, &format!("PingView {y}-{mo:02}-{d:02} {h:02}{mi:02}")) else { return };
+        let name = format!("PasPing {y}-{mo:02}-{d:02} {h:02}{mi:02}");
+        let filter = "Excel çalışma kitabı (*.xlsx)\0*.xlsx\0CSV (*.csv)\0*.csv\0";
+        let Some(path) = ask_path(self.wnd, Some(&name), filter, "xlsx") else { return };
         let csv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
         let data = if csv { table.to_csv(&self.decimal, &locale(LOCALE_SLIST, ";")) } else { table.to_xlsx() };
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = file_name(&path);
         self.message(&match std::fs::write(&path, data) {
             Ok(()) => format!("{} satır aktarıldı: {name}", table.rows.len()),
             Err(_) => format!("{name} yazılamadı. Dosya Excel'de açıksa kapatıp tekrar deneyin"),
@@ -626,7 +795,7 @@ impl App {
 
     fn edit_ports(&self) {
         let current = self.ports.borrow().clone();
-        if let Some(new) = ports_dialog::show(self.wnd, self.font, self.dpi, current) {
+        if let Some(new) = ports_dialog::show(self.owner(), current) {
             self.engine.set_ports(enabled(&new));
             self.message(&format!("{} port kontrol edilecek", enabled(&new).len()));
             *self.ports.borrow_mut() = new;
@@ -672,9 +841,11 @@ impl App {
                     self.engine.start();
                 }
                 self.update_toggle();
+                self.refresh();
             }
             ID_CLEAR => {
                 self.engine.clear();
+                *self.book.borrow_mut() = None;
                 self.message("Liste temizlendi");
                 self.refresh();
             }
@@ -683,6 +854,14 @@ impl App {
             ID_PORTS => self.edit_ports(),
             ID_COLUMNS => self.column_menu(true),
             ID_EXPORT => self.export(),
+            ID_EXPORT_BOOK => self.export_book(false),
+            ID_EXPORT_BOOK_CLEAR => self.export_book(true),
+            ID_EXPORT_LIST => self.export_list(),
+            ID_IMPORT => self.import(),
+            ID_RESET => {
+                self.engine.reset();
+                self.refresh();
+            }
             ID_SCAN => {
                 let ids = self.selected_ids();
                 self.engine.scan_ports(&ids);
@@ -737,14 +916,23 @@ impl App {
                 let checked = if visible.contains(&i) { MF_CHECKED } else { MF_UNCHECKED };
                 AppendMenuW(menu, MF_STRING | checked, ID_COLUMN_FIRST + i, wide(c.title).as_ptr());
             }
-            let mut p = POINT::default();
-            GetCursorPos(&mut p);
             if at_button {
-                let mut r = RECT::default();
-                GetWindowRect(GetDlgItem(self.wnd, ID_COLUMNS as i32), &mut r);
-                p = POINT { x: r.left, y: r.bottom };
+                self.menu_under(menu, ID_COLUMNS);
+            } else {
+                let mut p = POINT::default();
+                GetCursorPos(&mut p);
+                TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, self.wnd, null());
+                DestroyMenu(menu);
             }
-            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, self.wnd, null());
+        }
+    }
+
+    /// Menüyü bir düğmenin altında açar ve yok eder.
+    fn menu_under(&self, menu: HMENU, button: usize) {
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(GetDlgItem(self.wnd, button as i32), &mut r);
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, r.left, r.bottom, 0, self.wnd, null());
             DestroyMenu(menu);
         }
     }
@@ -770,6 +958,9 @@ impl App {
 
     unsafe fn notify(&self, l: LPARAM) -> LRESULT {
         let hdr = unsafe { &*(l as *const NMHDR) };
+        if hdr.hwndFrom == self.link && matches!(hdr.code, NM_CLICK | NM_RETURN) {
+            unsafe { ShellExecuteW(self.wnd, w!("open"), wide(REPOSITORY).as_ptr(), null(), null(), SW_SHOWNORMAL) };
+        }
         if hdr.hwndFrom != self.list {
             return 0;
         }
@@ -820,7 +1011,7 @@ impl App {
                 m.dwFlags = EMF_CENTERED;
                 let empty = self.filter().2;
                 let text = match empty {
-                    "" => "Excel'de hostname ve IP hücrelerini kopyalayıp buraya Ctrl+V ile yapıştırın ya da yukarıdan elle ekleyin",
+                    "" => "Excel'de hostname ve IP hücrelerini kopyalayıp buraya Ctrl+V ile yapıştırın, yukarıdan elle ekleyin ya da bir Excel dosyasını buraya bırakın",
                     text => text,
                 };
                 let text = wide(text);
@@ -835,6 +1026,7 @@ impl App {
 unsafe extern "system" fn wndproc(wnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let handled = match msg {
         WM_SIZE => with_app(|a| { a.layout(); 0 }),
+        WM_DROPFILES => with_app(|a| { a.dropped(w as HDROP); 0 }),
         WM_TIMER => with_app(|a| { a.refresh(); 0 }),
         WM_COMMAND => with_app(|a| { a.command(w & 0xffff, (w >> 16) as u32); 0 }),
         // Sağ tık başlıktaysa sütunlar, listedeyse satır menüsü
@@ -854,7 +1046,7 @@ unsafe extern "system" fn wndproc(wnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         }),
         WM_NOTIFY => with_app(|a| unsafe { a.notify(l) }),
         WM_GETMINMAXINFO => with_app(|a| {
-            unsafe { (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 940 * a.dpi / 96, y: 300 * a.dpi / 96 } };
+            unsafe { (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 960 * a.dpi / 96, y: 300 * a.dpi / 96 } };
             0
         }),
         WM_DESTROY => {
@@ -889,11 +1081,21 @@ fn compare(a: &Host, b: &Host, col: usize) -> Ordering {
     }
 }
 
-/// Uzantısı .xlsx veya .csv olan kayıt yeri sorar.
-fn ask_save_path(wnd: HWND, name: &str) -> Option<PathBuf> {
-    let mut file = wide(name);
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn from_wide(units: &[u16]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    std::ffi::OsString::from_wide(units).into()
+}
+
+/// Dosya sorar: `save` önerilen adsa kaydetmek için, yoksa açmak için.
+fn ask_path(wnd: HWND, save: Option<&str>, filter: &str, extension: &str) -> Option<PathBuf> {
+    let mut file = wide(save.unwrap_or_default());
     file.resize(1024, 0);
-    let filter = wide("Excel çalışma kitabı (*.xlsx)\0*.xlsx\0CSV (*.csv)\0*.csv\0");
+    let (filter, extension) = (wide(filter), wide(extension));
+    let flags = if save.is_some() { OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY } else { OFN_FILEMUSTEXIST | OFN_HIDEREADONLY };
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: wnd,
@@ -901,15 +1103,13 @@ fn ask_save_path(wnd: HWND, name: &str) -> Option<PathBuf> {
         nFilterIndex: 1,
         lpstrFile: file.as_mut_ptr(),
         nMaxFile: file.len() as u32,
-        lpstrDefExt: w!("xlsx"),
-        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        lpstrDefExt: extension.as_ptr(),
+        Flags: flags | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
-    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
-        return None;
-    }
+    let chosen = unsafe { if save.is_some() { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } };
     let len = file.iter().position(|&u| u == 0).unwrap_or(file.len());
-    Some(String::from_utf16_lossy(&file[..len]).into())
+    (chosen != 0).then(|| from_wide(&file[..len]))
 }
 
 /// Excel veya bir RDP oturumu panoyu kısa süre kilitleyebilir; birkaç kez dener.

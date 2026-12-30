@@ -284,6 +284,21 @@ impl Engine {
         s.version += 1;
     }
 
+    /// Sayaçları ve port sonuçlarını siler, bütün hostları baştan yoklar.
+    pub fn reset(&self) {
+        let mut s = self.lock();
+        s.cancel_ports();
+        for h in s.hosts.values_mut() {
+            let entry = Entry { name: std::mem::take(&mut h.name), ip: h.ip.filter(|_| !h.from_dns) };
+            *h = Host::new(h.id, entry);
+        }
+        s.epoch += 1;
+        s.version += 1;
+        let now = Instant::now();
+        s.due = if s.running { s.hosts.keys().map(|&id| Reverse((now, id))).collect() } else { BinaryHeap::new() };
+        self.0.wake.notify_all();
+    }
+
     pub fn set_interval(&self, secs: u32) {
         self.lock().interval = Duration::from_secs(u64::from(secs.clamp(1, 3600)));
     }
@@ -564,6 +579,21 @@ mod tests {
         assert!(h.is_suspect());
         (0..RECENT - 1).for_each(|_| h.record(ok, [0; 6]));
         assert!(!h.is_suspect());
+    }
+
+    #[test]
+    fn reset_starts_over() {
+        let e = Engine::new(Fake);
+        e.add(vec![entry("a", Some([10, 0, 0, 1])), entry("bilinen", None)]);
+        e.start();
+        wait_until(&e, |h| h.iter().all(|h| h.ok > 0));
+        e.stop();
+        e.reset();
+        let h = hosts(&e);
+        assert!(h.iter().all(|h| h.ok == 0 && h.status == Status::Waiting));
+        assert_eq!((h[0].ip.is_some(), h[1].ip, h[1].name.as_str()), (true, None, "bilinen"));
+        e.start();
+        wait_until(&e, |h| h.iter().all(|h| h.ok > 0));
     }
 
     #[test]

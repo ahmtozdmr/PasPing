@@ -1,0 +1,8 @@
+# Visual C++ ile derlerken: tek dosya kalsın (ayrı çalışma kitaplığı istemesin),
+# DLL'ler yalnızca System32'den yüklensin, denetim akışı koruması açık olsun.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-Ctarget-feature=+crt-static",
+    "-Ccontrol-flow-guard",
+    "-Clink-arg=/DEPENDENTLOADFLAG:0x800",
+]

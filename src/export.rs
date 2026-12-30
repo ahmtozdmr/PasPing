@@ -1,6 +1,7 @@
 //! Listenin Excel'e bozulmadan aktarılması: pano için HTML ve metin, dosya için xlsx ve csv.
 
 use crate::engine::Stamp;
+use crate::zip::Writer;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -66,6 +67,8 @@ impl Table {
 
     pub fn to_csv(&self, decimal: &str, sep: &str) -> Vec<u8> {
         let quote = |s: String| {
+            // Formül gibi başlayan bir ad Excel'de çalıştırılmasın.
+            let s = if s.starts_with(['=', '+', '@']) { format!("'{s}") } else { s };
             if s.contains(sep) || s.contains(['"', '\r', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
         };
         // BOM, Excel'in Türkçe karakterleri doğru okuması için gerekir.
@@ -164,14 +167,18 @@ impl Table {
         let range = format!("A1:{}{}", column_letter(self.columns.len().max(1) - 1), self.rows.len() + 1);
         sheet += &format!("</sheetData><autoFilter ref=\"{range}\"/></worksheet>");
 
-        zip(&[
+        let mut zip = Writer::default();
+        for (name, body) in [
             ("[Content_Types].xml", format!("{head}<Types xmlns=\"{pkg}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>")),
             ("_rels/.rels", format!("{head}<Relationships xmlns=\"{pkg}/relationships\"><Relationship Id=\"rId1\" Type=\"{rel}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")),
-            ("xl/workbook.xml", format!("{head}<workbook xmlns=\"{main}\" xmlns:r=\"{rel}\"><sheets><sheet name=\"PingView\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")),
+            ("xl/workbook.xml", format!("{head}<workbook xmlns=\"{main}\" xmlns:r=\"{rel}\"><sheets><sheet name=\"PasPing\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")),
             ("xl/_rels/workbook.xml.rels", format!("{head}<Relationships xmlns=\"{pkg}/relationships\"><Relationship Id=\"rId1\" Type=\"{rel}/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"{rel}/styles\" Target=\"styles.xml\"/></Relationships>")),
             ("xl/styles.xml", styles),
             ("xl/worksheets/sheet1.xml", sheet),
-        ])
+        ] {
+            zip.add(name, &body);
+        }
+        zip.finish()
     }
 }
 
@@ -205,51 +212,6 @@ fn excel_date([y, mo, d, h, mi, s]: Stamp) -> f64 {
     (days - epoch) as f64 + f64::from(u32::from(h) * 3600 + u32::from(mi) * 60 + u32::from(s)) / 86400.0
 }
 
-/// Sıkıştırmasız ZIP
-fn zip(files: &[(&str, String)]) -> Vec<u8> {
-    let (mut out, mut directory) = (Vec::new(), Vec::new());
-    for (name, data) in files {
-        let offset = out.len() as u32;
-        let mut common = Vec::new();
-        for v in [20u16, 0x0800, 0, 0, 0x0021] {
-            common.extend(v.to_le_bytes()); // sürüm, UTF-8, sıkıştırma yok, saat, tarih
-        }
-        for v in [crc32(data.as_bytes()), data.len() as u32, data.len() as u32] {
-            common.extend(v.to_le_bytes());
-        }
-        common.extend((name.len() as u16).to_le_bytes());
-        common.extend(0u16.to_le_bytes());
-
-        out.extend(b"PK\x03\x04");
-        out.extend(&common);
-        out.extend(name.as_bytes());
-        out.extend(data.as_bytes());
-
-        directory.extend(b"PK\x01\x02");
-        directory.extend(20u16.to_le_bytes());
-        directory.extend(&common);
-        directory.extend([0u8; 10]);
-        directory.extend(offset.to_le_bytes());
-        directory.extend(name.as_bytes());
-    }
-    let start = out.len() as u32;
-    let size = directory.len() as u32;
-    out.extend(directory);
-    out.extend(b"PK\x05\x06\0\0\0\0");
-    out.extend((files.len() as u16).to_le_bytes());
-    out.extend((files.len() as u16).to_le_bytes());
-    out.extend(size.to_le_bytes());
-    out.extend(start.to_le_bytes());
-    out.extend([0u8; 2]);
-    out
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |crc, b| {
-        (0..8).fold(crc ^ u32::from(*b), |c, _| if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,8 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn checksums_and_dates() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    fn dates() {
         assert_eq!(excel_date([1900, 3, 1, 0, 0, 0]), 61.0);
         assert_eq!(excel_date([2026, 1, 1, 12, 0, 0]), 46023.5);
     }
@@ -292,12 +253,12 @@ mod tests {
         assert!(text.contains("<td style='mso-number-format:\"\\@\"'>00123</td><td>4</td>"));
     }
 
-    /// `PINGVIEW_TEST_DIR` verilirse dosyalar başka programlarla açılabilsin diye diske yazılır.
+    /// `PASPING_TEST_DIR` verilirse dosyalar başka programlarla açılabilsin diye diske yazılır.
     #[test]
     fn xlsx_is_a_zip() {
         let data = table().to_xlsx();
         assert!(data.starts_with(b"PK\x03\x04"));
-        if let Ok(dir) = std::env::var("PINGVIEW_TEST_DIR") {
+        if let Ok(dir) = std::env::var("PASPING_TEST_DIR") {
             std::fs::write(format!("{dir}/t.xlsx"), data).unwrap();
             let html = table().to_clipboard_html(",");
             std::fs::write(format!("{dir}/t.html"), &html[..html.len() - 1]).unwrap();

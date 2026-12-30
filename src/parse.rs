@@ -166,6 +166,8 @@ fn normalize(s: &str) -> String {
         .filter_map(|c| match c {
             '\u{307}' => None,
             'ı' => Some('i'),
+            'ğ' => Some('g'),
+            'ç' => Some('c'),
             '_' | '-' => Some(' '),
             c => Some(c),
         })
@@ -259,6 +261,53 @@ fn parse_ip(s: &str) -> Option<Ipv4Addr> {
     }
     // 224 ve üzeri: multicast, broadcast, alt ağ maskeleri. 0.x: geçersiz hedef.
     (parts.next().is_none() && (1..224).contains(&octets[0])).then(|| octets.into())
+}
+
+/// Bir yazının içindeki cihaz adresleri: "sunucu (10.0.0.1)", "10.0.0.1 / 10.0.0.2". Ağ adresi
+/// (10.0.0.0/24), ağ maskesi (255.255.255.0) ve "v1.2.3.4" sayılmaz; "10.0.0.5/24" sayılır.
+pub fn device_ips(s: &str) -> Vec<Ipv4Addr> {
+    let b = s.as_bytes();
+    let letter = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        if from > 0 && (letter(from - 1) || b[from - 1] == b'.') || letter(i) {
+            continue;
+        }
+        let Some(ip) = parse_ip(s[from..i].trim_end_matches('.')) else { continue };
+        if b.get(i) == Some(&b'/') {
+            let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if let Ok(prefix) = s[i + 1..i + 1 + digits].parse::<u8>() {
+                i += 1 + digits;
+                if prefix < 31 && u32::from(ip) & !mask(prefix) == 0 {
+                    continue;
+                }
+            }
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+pub fn is_name_heading(s: &str) -> bool {
+    const NAMES: &[&str] = &["host", "hostname", "host name", "host adi", "ad", "adi", "isim", "cihaz", "cihaz adi", "name", "device", "device name", "server", "server name", "sunucu", "sunucu adi", "bilgisayar", "bilgisayar adi", "computer", "computer name"];
+    NAMES.contains(&normalize(s).as_str())
+}
+
+/// Satırdan satıra ortak olan, cihazın kendisi olmayan adreslerin başlığı
+pub fn is_shared_heading(s: &str) -> bool {
+    const SHARED: &[&str] = &["gateway", "default gateway", "gw", "ag gecidi", "varsayilan ag gecidi", "dns", "dns 1", "dns 2", "dns1", "dns2", "subnet", "subnet mask", "netmask", "mask", "maske", "alt ag maskesi"];
+    SHARED.contains(&normalize(s).as_str())
 }
 
 fn is_number(s: &str) -> bool {
@@ -380,6 +429,16 @@ mod tests {
         let p = parse_typed("10.0.0.0/8");
         assert_eq!(p.entries, []);
         assert_eq!(p.skipped, ["10.0.0.0/8 (subnet en fazla /20 olabilir)"]);
+    }
+
+    #[test]
+    fn addresses_inside_text() {
+        let found = |s| device_ips(s).iter().map(ToString::to_string).collect::<Vec<_>>().join("|");
+        assert_eq!(found("sunucu (10.0.0.1), yedek 10.0.0.2."), "10.0.0.1|10.0.0.2");
+        assert_eq!(found("10.0.0.5/24"), "10.0.0.5");
+        assert_eq!(found("10.0.0.0/24 255.255.255.0 v1.2.3.4 1.2.3.4.5 10.0.0.300 0.0.0.0"), "");
+        assert_eq!(found("http://10.0.0.7:8080/a çğ10.0.0.8 10.0.0.9/"), "10.0.0.7|10.0.0.8|10.0.0.9");
+        assert!(is_shared_heading("Ağ Geçidi") && is_name_heading("SUNUCU ADI"));
     }
 
     #[test]

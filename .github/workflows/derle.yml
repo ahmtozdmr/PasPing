@@ -1,0 +1,58 @@
+# Her gönderimde testleri çalıştırır. Bir release yayımlanınca programı burada derler,
+# kaynağını belgeler (attestation) ve zip'i release'e ekler.
+name: Derle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+  yayimla:
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Etiket ile programın sürümü aynı mı?
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - run: rustup update stable
+      - run: cargo build --release --locked
+      - name: Zip
+        run: |
+          mkdir paket
+          cp target/release/PasPing.exe README.md LICENSE paket/
+          cd paket && 7z a "../PasPing-${TAG#v}-windows-x86_64.zip" .
+      - uses: actions/attest-build-provenance@8beda2b7ed98355c0e97c0a63bec38ae472e66c4 # v4
+        with:
+          subject-path: |
+            PasPing-*.zip
+            paket/PasPing.exe
+      - run: gh release upload "$TAG" PasPing-*.zip --clobber
