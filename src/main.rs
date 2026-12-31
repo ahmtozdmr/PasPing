@@ -11,6 +11,7 @@ mod ports;
 mod ports_dialog;
 mod settings;
 mod ui;
+mod update;
 mod zip;
 
 fn main() {

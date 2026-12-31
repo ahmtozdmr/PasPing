@@ -16,6 +16,7 @@ Excel'de hücreleri kopyalayın, PasPing'de Ctrl+V yapın. Ping hemen başlar.
 - `10.0.0.0/24` yazınca subnetteki bütün adresler eklenir (en fazla /20). `10.0.0.0 255.255.255.0` da olur.
 - Sütun sırası önemli değildir. Başlık satırı atlanır, başka sütunlar varsa başlıktan doğru sütun bulunur.
 - Sekme, virgül, noktalı virgül ve boşlukla ayrılmış listeler okunur. Tek sütun IP ya da tek sütun hostname de olur.
+- Notlardan ya da web sayfasından kopyalanan yazılar da olur: `10.0.0.1 – Giriş Kamerası`, `NVR (10.0.0.1)`, `IP: 10.0.0.1`. IP satırın neresindeyse oradan alınır, kalan yazı ad olur.
 - IP varsa IP'ye ping atılır. Yalnızca hostname varsa adres DNS'ten bulunur.
 - Yeni yapıştırma listeye eklenir, tekrar edenler atlanır. Okunamayan satırlar alttaki çubukta bildirilir.
 - Del seçili satırları siler. Sütun başlığına tıklamak sıralar.
@@ -45,6 +46,10 @@ Ping'e yanıt veren hostlarda sık kullanılan 20 TCP portu dakikada bir kontrol
 Alttaki çubuk ilk turun ne kadarının bittiğini gösterir. "Sıfırla" sayaçları silip baştan başlatır.
 
 Ayarlar programın yanındaki `PasPing.ini` dosyasında tutulur. Liste kapanışta saklanmaz. IPv6 desteklenmez.
+
+### Yeni sürüm kontrolü
+
+Program açılırken GitHub'daki son sürüme bakar. Yenisi varsa başlıkta ve sağ üstteki bağlantıda gösterir; kendiliğinden bir şey indirmez. İnternet yoksa sessizce geçer. Listenizle ilgili hiçbir bilgi gönderilmez. Kapatmak için `PasPing.ini` dosyasında `check_updates=0` yazın.
 
 ## Derleme
 

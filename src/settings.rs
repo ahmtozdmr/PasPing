@@ -9,6 +9,8 @@ pub struct Settings {
     pub interval: u32,
     pub timeout: u32,
     pub check_ports: bool,
+    /// Açılışta yeni sürüme bakılsın mı?
+    pub check_updates: bool,
     /// Görünen sütunların anahtarı ve genişliği, ekrandaki sırayla. Boşsa varsayılan.
     pub columns: Vec<(String, i32)>,
     pub ports: Vec<Port>,
@@ -16,7 +18,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { interval: 5, timeout: 1000, check_ports: true, columns: Vec::new(), ports: ports::standard() }
+        Self { interval: 5, timeout: 1000, check_ports: true, check_updates: true, columns: Vec::new(), ports: ports::standard() }
     }
 }
 
@@ -46,6 +48,7 @@ impl Settings {
                 "interval" => s.interval = value.parse().unwrap_or(s.interval).clamp(1, 3600),
                 "timeout" => s.timeout = value.parse().unwrap_or(s.timeout).clamp(50, 10_000),
                 "check_ports" => s.check_ports = value != "0",
+                "check_updates" => s.check_updates = value != "0",
                 "column" => {
                     if let Some((name, width)) = value.split_once('|')
                         && let Ok(width) = width.parse::<i32>()
@@ -70,7 +73,7 @@ impl Settings {
     }
 
     fn format(&self) -> String {
-        let mut out = format!("interval={}\r\ntimeout={}\r\ncheck_ports={}\r\n", self.interval, self.timeout, u8::from(self.check_ports));
+        let mut out = format!("interval={}\r\ntimeout={}\r\ncheck_ports={}\r\ncheck_updates={}\r\n", self.interval, self.timeout, u8::from(self.check_ports), u8::from(self.check_updates));
         for (name, width) in &self.columns {
             out += &format!("column={name}|{width}\r\n");
         }
@@ -88,7 +91,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Settings { interval: 9, timeout: 300, check_ports: false, columns: vec![("ip".into(), 100), ("name".into(), 80)], ..Default::default() };
+        let mut s = Settings { interval: 9, timeout: 300, check_ports: false, check_updates: false, columns: vec![("ip".into(), 100), ("name".into(), 80)], ..Default::default() };
         ports::merge(&mut s.ports, ports::parse("activemq: 61616").unwrap());
         s.ports[0].enabled = false;
         assert_eq!(Settings::parse(&s.format()), s);

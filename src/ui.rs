@@ -30,6 +30,7 @@ use crate::engine::{Engine, Host, Net, Status};
 use crate::export::{Table, Tone, Value};
 use crate::ports::{self, Port};
 use crate::settings::Settings;
+use crate::update::{self, Version};
 use crate::{columns_dialog, net, parse, ports_dialog};
 
 const TITLE: &str = concat!("PasPing ", env!("CARGO_PKG_VERSION"));
@@ -65,7 +66,9 @@ const ID_COLUMN_FIRST: usize = 300;
 const CF_UNICODETEXT: u32 = 13;
 
 /// Sağ üstteki sürüm ve GitHub bağlantısının genişliği
-const LINK_WIDTH: i32 = 150;
+const LINK_WIDTH: i32 = 160;
+/// Yeni sürüm bulundu; wParam sürümdür.
+const WM_UPDATE: u32 = WM_APP + 1;
 const GREY: COLORREF = 0x0080_8080;
 
 struct Column {
@@ -157,6 +160,9 @@ struct App {
     check_ports: HWND,
     font: HFONT,
     link: HWND,
+    check_updates: bool,
+    /// Yayımlanmış daha yeni sürüm
+    newer: Cell<Option<Version>>,
     interval: HWND,
     timeout: HWND,
     manual: HWND,
@@ -252,6 +258,14 @@ pub fn run() {
         DragAcceptFiles(wnd, 1);
         SetTimer(wnd, 1, 500, None);
         ShowWindow(wnd, SW_SHOWDEFAULT);
+        if settings.check_updates {
+            let wnd = wnd as usize;
+            std::thread::spawn(move || {
+                if let Some(version) = update::newer() {
+                    PostMessageW(wnd as HWND, WM_UPDATE, version.pack(), 0);
+                }
+            });
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -346,6 +360,8 @@ unsafe fn build(wnd: HWND, inst: HINSTANCE, dpi: i32, settings: &Settings) -> Ap
         check_ports,
         font,
         link,
+        check_updates: settings.check_updates,
+        newer: Cell::new(None),
         interval,
         timeout,
         manual,
@@ -433,6 +449,7 @@ impl App {
             interval: number(ID_INTERVAL, 5),
             timeout: number(ID_TIMEOUT, 1000),
             check_ports: self.checks_ports(),
+            check_updates: self.check_updates,
             columns: self.columns().into_iter().map(|(c, w)| (COLUMNS[c].key.into(), w)).collect(),
             ports: self.ports.borrow().clone(),
         };
@@ -462,6 +479,13 @@ impl App {
             ShowWindow(self.link, if left > px(945) { SW_SHOW } else { SW_HIDE });
             MoveWindow(self.list, 0, self.toolbar_height, client.right, height.max(0), 1);
         }
+    }
+
+    /// Bağlantı pencere darken gizlendiği için haber başlıkta da durur.
+    fn update_found(&self, version: Version) {
+        self.newer.set(Some(version));
+        set_text(self.link, &format!("<a>Yeni sürüm: {version} - İndir</a>"));
+        set_text(self.wnd, &format!("{TITLE} (yeni sürüm var: {version})"));
     }
 
     fn message(&self, s: &str) {
@@ -959,7 +983,8 @@ impl App {
     unsafe fn notify(&self, l: LPARAM) -> LRESULT {
         let hdr = unsafe { &*(l as *const NMHDR) };
         if hdr.hwndFrom == self.link && matches!(hdr.code, NM_CLICK | NM_RETURN) {
-            unsafe { ShellExecuteW(self.wnd, w!("open"), wide(REPOSITORY).as_ptr(), null(), null(), SW_SHOWNORMAL) };
+            let page = if self.newer.get().is_some() { concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest") } else { REPOSITORY };
+            unsafe { ShellExecuteW(self.wnd, w!("open"), wide(page).as_ptr(), null(), null(), SW_SHOWNORMAL) };
         }
         if hdr.hwndFrom != self.list {
             return 0;
@@ -1027,6 +1052,7 @@ unsafe extern "system" fn wndproc(wnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     let handled = match msg {
         WM_SIZE => with_app(|a| { a.layout(); 0 }),
         WM_DROPFILES => with_app(|a| { a.dropped(w as HDROP); 0 }),
+        WM_UPDATE => with_app(|a| { a.update_found(Version::unpack(w)); 0 }),
         WM_TIMER => with_app(|a| { a.refresh(); 0 }),
         WM_COMMAND => with_app(|a| { a.command(w & 0xffff, (w >> 16) as u32); 0 }),
         // Sağ tık başlıktaysa sütunlar, listedeyse satır menüsü
