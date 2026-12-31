@@ -1,5 +1,7 @@
 # PasPing
 
+[English](README.en.md)
+
 Excel'den yapıştırılan ya da elle girilen hostname, IP ve subnetlere sürekli ping atan, açık portları gösteren, kurulumsuz tek dosyalık Windows aracı (Windows 10/11, 64 bit). Yönetici yetkisi istemez. Rust ile yazılmıştır; 0.4'e kadar adı PingView'dı.
 
 ![PasPing ekran görüntüsü](docs/pasping.png)
